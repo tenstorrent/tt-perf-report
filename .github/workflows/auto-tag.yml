@@ -1,0 +1,64 @@
+name: Tag release on version bump
+
+# Creates the v<version> tag when a push to main changes the version in
+# pyproject.toml. The tag push then starts build-pypi.yml, which publishes to
+# PyPI.
+#
+# Tags are created with a GitHub App token rather than GITHUB_TOKEN for two
+# reasons: a ruleset restricts tag creation, and events created with
+# GITHUB_TOKEN do not start other workflows. The app must be installed on this
+# repository with Contents: read and write, and be on the tag ruleset's bypass
+# list. Its credentials go in the RELEASE_APP_ID variable and the
+# RELEASE_APP_PRIVATE_KEY secret.
+
+on:
+  push:
+    branches: [main]
+    paths: [pyproject.toml]
+  workflow_dispatch:  # tags the current version on main, e.g. to catch up
+
+concurrency:
+  group: auto-tag
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    name: Create version tag
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: Read version from pyproject.toml
+      id: version
+      run: |
+        version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+        echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+
+    - name: Generate app token
+      id: app-token
+      uses: actions/create-github-app-token@v2
+      with:
+        app-id: ${{ vars.RELEASE_APP_ID }}
+        private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+    - name: Create tag if it does not exist
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        TAG: ${{ steps.version.outputs.tag }}
+      run: |
+        if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --silent 2>/dev/null; then
+          echo "::notice::${TAG} already exists; nothing to do."
+          exit 0
+        fi
+        gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+          -f ref="refs/tags/${TAG}" \
+          -f sha="${GITHUB_SHA}" \
+          --silent
+        echo "::notice::Created ${TAG} at ${GITHUB_SHA}."
