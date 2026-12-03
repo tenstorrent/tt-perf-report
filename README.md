@@ -116,7 +116,7 @@ The performance report provides several key metrics for analyzing operation perf
 
 - **DRAM**: Memory bandwidth achieved (in GB/s)
 - **DRAM %**: Percentage of theoretical peak DRAM bandwidth (288 GB/s on Wormhole, 512 GB/s on Blackhole P150, or 448 GB/s on Blackhole P100)
-- **Overall DRAM roofline**: The total row reports modeled DRAM bandwidth and DRAM % across the visible report window
+- **Overall DRAM roofline**: The total row reports modeled DRAM bandwidth and DRAM % across the visible report window. Ops that declare their DRAM bytes (see **Bound Analysis**) count towards it alongside matmuls
 - **FLOPs**: Compute throughput achieved (in TFLOPs)
 - **FLOPs %**: Percentage of theoretical peak compute for the given math fidelity
 - **Bound**: Performance classification of the operation:
@@ -126,7 +126,7 @@ The performance report provides several key metrics for analyzing operation perf
   - `SLOW`: Analysed, but neither DRAM nor FLOPs explains the duration (both below 65%)
   - `HOST`: Operation running on host CPU
 
-  `DRAM`, `FLOP`, `BOTH` and `SLOW` are only derived for matmuls. A blank **Bound**, **DRAM %** or **FLOPs %** does not mean the op is fine: for most op types those figures are never modelled. `--csv` records which model ran in **Bound Analysis**, so read that before concluding an op is not a bottleneck.
+  `DRAM`, `FLOP`, `BOTH` and `SLOW` are only derived for matmuls and for ops that declare their work (see **Bound Analysis**). A matmul needs both figures. An op that declares only its bytes or only its FLOPs gets `DRAM` or `FLOP` once that one figure reaches 65%, and a blank **Bound** below it, since the undeclared figure could still be the limit. A blank **Bound**, **DRAM %** or **FLOPs %** does not mean the op is fine: for most op types those figures are never modelled. `--csv` records which model ran in **Bound Analysis**, so read that before concluding an op is not a bottleneck.
 
 ### Classification Fields
 
@@ -141,10 +141,11 @@ Added to the per-op `--csv` output; the terminal table is unchanged. The stacked
   - `Other`: Not yet classified. The tool prints a warning naming each such op
   - Blank for signposts
 - **Bound Analysis**: Which roofline model produced **DRAM %**, **FLOPs %** and **Bound**:
-  - `full`: DRAM and FLOPs (matmuls). Either figure can still be blank when the trace lacks the inputs the model needs
+  - `full`: DRAM and FLOPs, from the op's shapes (matmuls) or from the work it declares (below). Either figure can still be blank when the trace lacks the inputs the model needs
   - `flops_only`: FLOPs only (convolutions), so **DRAM %** is always blank and **Bound** is never set
   - `none`: Not analysed; **DRAM %** and **FLOPs %** are blank whatever the op's real behaviour, and so is **Bound**, except `HOST` for host (`(torch)`) ops
 
+  Any op whose **ATTRIBUTES** declare its work on one device (`declared_dram_bytes_read`, `declared_dram_bytes_written`, `declared_flops`, optionally `declared_math_fidelity`; `ttnn.generic_op` writes them from `ProgramDescriptor.performance`) is analysed from those numbers, and a declaration overrides the matmul shape model. **DRAM** is the declared bytes over the device kernel duration, and **FLOPs %** uses the declared fidelity, else the op's **MATH FIDELITY**, and the op's core count. A negative or implausibly large declared count is read as undeclared, and a fidelity other than `HiFi4`, `HiFi3`, `HiFi2` or `LoFi` leaves **FLOPs %** blank
 ### Additional Fields
 
 - **Math Fidelity**: Precision configuration used for matrix operations. Utilization is based on the operation's actual core count. Blackhole-family per-core peaks use phase divisors (HiFi4=/4, HiFi3=/3, HiFi2=/2, LoFi=/1). Wormhole uses published chip peaks; HiFi3 is HiFi4×4/3 (LoFi is empirical). Full-chip reference peaks are:
@@ -159,6 +160,42 @@ The tool automatically highlights potential optimization opportunities:
 - Green core counts indicate either all the cores the operation was given — the subdevice's budget on a partitioned run — or a DRAM-sharded matmul, which runs on a fixed set of DRAM-interface workers rather than on a grid it could grow into
 - Green DRAM % and FLOPs % indicate good utilization of available resources
 - Yellow metrics indicate room for optimization
+
+## Measured columns
+
+Besides the modelled DRAM % and FLOPs %, the report fills a measured block for any op, `ttnn.generic_op` and fused
+kernels included, when the trace carries the inputs. Capture them in one run:
+
+```bash
+python -m tracy -r -o PROFILE_DIR \
+    --collect-noc-traces --sync-host-device --enable-sum-profiling \
+    --profiler-capture-perf-counters=fpu,pack,unpack,instrn,l1_0 --op-support-count 8000 \
+    -m pytest path/to/test.py
+tt-perf-report PROFILE_DIR/reports/<date>/ops_perf_results_<date>.csv --csv report.csv --json report.json
+```
+
+A capture with perf counters is processed without the C++ post-processing, and its CSV leaves **DEVICE ARCH** blank; pass `--arch blackhole` (or the right architecture) there, or the peaks default to Wormhole's.
+
+tt-perf-report finds the NoC traces and `sync_device_info.csv` in `PROFILE_DIR/.logs` on its own: it looks two levels
+above the CSV only while the CSV is still at `reports/<date>/ops_perf_results_*.csv`, and otherwise in a `.logs` folder
+next to the CSV. `--noc-traces DIR` and `--sync-file FILE` point elsewhere, and `--no-auto-logs` turns the search off.
+With several CSVs each uses its own `.logs`, and the two options apply to the first. A malformed trace file is skipped
+with a warning. Each column stays blank without its input, and `--json` lists under `inputs` the NoC traces and sync
+data used (paths relative to their CSV) and the perf-counter and sum-profiling columns the CSV carries, each an empty
+list when absent.
+
+| column | input | meaning |
+|---|---|---|
+| **Measured DRAM Bytes [B]**, **Measured DRAM [GB/s]**, **Measured DRAM [%]** | `--collect-noc-traces` | bytes of the op's NoC transfers whose remote end is a DRAM endpoint, per device, over the device kernel duration; % of the architecture's peak. Only transfers made through the instrumented dataflow API are traced |
+| **Modelled DRAM Bytes [B]**, **Measured/Modelled DRAM**, **DRAM Model Mismatch** | NoC traces and a DRAM model (matmul shapes or the op's declared bytes) | measured over modelled bytes; the flag is set when they differ by more than 20 %, or when a model of zero bytes meets measured traffic |
+| **FPU Util [%]**, **SFPU Util [%]**, **Math Util [%]**, **Packer Util [%]**, **Math Waiting on Unpack [%]**, **Thread Stall [%]** | `--profiler-capture-perf-counters` | means over the cores that ran a compute kernel (cores without one have no counters); Thread Stall is the highest of the three TRISC threads' stall rates |
+| **CB Wait [%]** | `--enable-sum-profiling` | compute-side circular-buffer wait (wait front plus reserve back) as a share of the op's core time on its device |
+| **Last Chip In**, **Arrival Spread [μs]**, **Last Chip Out**, **Finish Spread [μs]**, **Self Arrival Lead [μs]**, **Chip Sync Error [μs]** | `--sync-host-device` (or SYNCED START/END [ns] columns) | for the same op on every chip, on one clock: the chip that started last and by how much after the first, the chip that finished last, and how long this row's chip started before the last one. The device sync runs at device open and close; Chip Sync Error is how far those two fits disagree at the op, and can reach tens of μs on a long run, so read the arrival columns against it (Bound By does). It is blank when not measured: with the SYNCED columns, or when a device has only one fit |
+| **Bound By** | all of the above, then the modelled roofline | one line per op, the first that applies: `host` for host ops, `DRAM (..% of peak)` from measured DRAM, `math (..% util)` from the counters, `waiting on chip N (.. μs)`, `waiting on CB (..% of compute time)`, `dispatch (gap .. μs > op .. μs)`, then the modelled **Bound** as `DRAM (modelled roofline)`, `math (modelled roofline)` or `DRAM and math (modelled roofline)`, else `unexplained`. Thresholds: 65 % for DRAM and math, a chip lead of at least 2 μs, 20 % of the op and twice the Chip Sync Error, CB waits from 30 % |
+
+The CSV column set and order do not depend on the input, and `--json` writes the same columns per op, **Advice** and
+**Raw OP Code** included when enabled, under the schema tag `tt-perf-report/ops/v1`, so a script or an agent can read
+either without inspecting the file first. Blank cells are `null` in the JSON.
 
 ## Examples
 
