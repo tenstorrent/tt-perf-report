@@ -6,9 +6,11 @@
 import pandas as pd
 import pytest
 
+from tt_perf_report import perf_report
 from tt_perf_report.perf_report import (
     BOUND_ANALYSIS_FULL,
     BOUND_ANALYSIS_NONE,
+    MAX_PLAUSIBLE_DECLARED_COUNT,
     ArchitectureSpec,
     analyze_declared_roofline,
     analyze_op,
@@ -19,10 +21,16 @@ BLACKHOLE = ArchitectureSpec.from_name("blackhole")
 pytestmark = pytest.mark.usefixtures("reset_classification_cache")
 
 
-def _row(attributes, duration_ns=10_000, cores=110, math_fidelity="HiFi4"):
+def _row(
+    attributes,
+    duration_ns=10_000,
+    cores=110,
+    math_fidelity="HiFi4",
+    op_code="GenericOpDeviceOperation",
+):
     return pd.Series(
         {
-            "OP CODE": "GenericOpDeviceOperation",
+            "OP CODE": op_code,
             "OP TYPE": "tt_dnn_device",
             "DEVICE ID": 0,
             "CORE COUNT": cores,
@@ -61,7 +69,7 @@ def test_no_declaration_is_not_analysed():
 
 
 def test_declared_dram_bytes_against_peak_bandwidth():
-    # 4,096,000 + 1,024,000 bytes in 10 µs = 512 GB/s, the Blackhole peak
+    # 4,096,000 + 1,024,000 bytes in 10 μs = 512 GB/s, the Blackhole peak
     declared = analyze_declared_roofline(
         _row(_attributes(read=4_096_000, written=1_024_000, flops=0)), BLACKHOLE
     )
@@ -74,7 +82,7 @@ def test_declared_dram_bytes_against_peak_bandwidth():
 
 def test_declared_flops_use_declared_fidelity_over_kernel_fidelity():
     peak_lofi = BLACKHOLE.tflops_per_core("LoFi") * 1e12 * 110
-    flops = int(peak_lofi * 10e-6 / 2)  # half of the LoFi peak over 10 µs
+    flops = int(peak_lofi * 10e-6 / 2)  # half of the LoFi peak over 10 μs
     row = _row(_attributes(flops=flops, fidelity="LoFi"), math_fidelity="HiFi4")
 
     declared = analyze_declared_roofline(row, BLACKHOLE)
@@ -116,3 +124,73 @@ def test_invalid_duration_keeps_bytes_but_no_rates():
     assert declared.dram_bytes == 1000
     assert declared.dram_speed_gb_s is None
     assert declared.dram_percentage is None
+
+
+@pytest.mark.parametrize(
+    "value", [-1, MAX_PLAUSIBLE_DECLARED_COUNT + 1, 10**400, "1e20", "lots"]
+)
+def test_implausible_declarations_are_undeclared(value):
+    assert analyze_declared_roofline(_row(_attributes(read=value)), BLACKHOLE) is None
+
+    declared = analyze_declared_roofline(
+        _row(_attributes(read=value, written=1_000)), BLACKHOLE
+    )
+    assert declared.dram_bytes == 1_000
+
+
+def test_attributes_without_a_declaration_are_not_scanned(mocker):
+    scan = mocker.spy(perf_report, "get_attribute_value")
+
+    assert (
+        analyze_declared_roofline(_row("{'num_mesh_programs': '1'}"), BLACKHOLE) is None
+    )
+    assert scan.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "declared, kernel, expected",
+    [
+        ("MathFidelity::LoFi", "HiFi4", "LoFi"),
+        ("HiFi3", "HiFi4", "HiFi3"),
+        ("std::nullopt", "MathFidelity::HiFi2", "HiFi2"),
+        ("SuperFi", "HiFi4", None),
+        ("std::nullopt", "unknown", None),
+    ],
+)
+def test_declared_fidelity_is_one_of_the_known_four(declared, kernel, expected):
+    row = _row(_attributes(flops=1_000_000, fidelity=declared), math_fidelity=kernel)
+
+    result = analyze_declared_roofline(row, BLACKHOLE)
+
+    assert result.math_fidelity == expected
+    assert (result.flops_percentage is None) == (expected is None)
+
+
+def test_zero_declared_flops_is_zero_percent():
+    declared = analyze_declared_roofline(_row(_attributes(flops=0)), BLACKHOLE)
+
+    assert declared.flops_percentage == 0
+
+
+def test_negative_duration_gives_no_rates():
+    declared = analyze_declared_roofline(
+        _row(_attributes(read=1000), duration_ns=-5), BLACKHOLE
+    )
+
+    assert declared.dram_bytes == 1000
+    assert declared.dram_speed_gb_s is None
+
+
+def test_declaration_takes_precedence_over_the_matmul_model(mocker):
+    row = _row(
+        _attributes(read=4_000_000, written=1_000),
+        op_code="MatmulDeviceOperation",
+    )
+    shape_model = mocker.spy(perf_report, "analyze_matmul")
+
+    op, _ = analyze_op(row, None, arch_spec=BLACKHOLE)
+
+    assert shape_model.call_count == 0
+    assert op["DRAM Bytes"].raw_value == 4_001_000
+    assert op["DRAM"].raw_value == pytest.approx(400.1)
+    assert op["OP Code"].raw_value == "MatmulDeviceOperation"

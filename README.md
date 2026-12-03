@@ -116,7 +116,7 @@ The performance report provides several key metrics for analyzing operation perf
 
 - **DRAM**: Memory bandwidth achieved (in GB/s)
 - **DRAM %**: Percentage of theoretical peak DRAM bandwidth (288 GB/s on Wormhole, 512 GB/s on Blackhole P150, or 448 GB/s on Blackhole P100)
-- **Overall DRAM roofline**: The total row reports modeled DRAM bandwidth and DRAM % across the visible report window
+- **Overall DRAM roofline**: The total row reports modeled DRAM bandwidth and DRAM % across the visible report window. Ops that declare their DRAM bytes (see **Bound Analysis**) count towards it alongside matmuls
 - **FLOPs**: Compute throughput achieved (in TFLOPs)
 - **FLOPs %**: Percentage of theoretical peak compute for the given math fidelity
 - **Bound**: Performance classification of the operation:
@@ -141,11 +141,11 @@ Added to the per-op `--csv` output; the terminal table is unchanged. The stacked
   - `Other`: Not yet classified. The tool prints a warning naming each such op
   - Blank for signposts
 - **Bound Analysis**: Which roofline model produced **DRAM %**, **FLOPs %** and **Bound**:
-  - `full`: DRAM and FLOPs (matmuls). Either figure can still be blank when the trace lacks the inputs the model needs
-    Any op whose **ATTRIBUTES** declare its work on one device (`declared_dram_bytes_read`, `declared_dram_bytes_written`, `declared_flops`, optionally `declared_math_fidelity`; `ttnn.generic_op` writes them from `ProgramDescriptor.performance`) is analysed from those numbers instead of its shapes: **DRAM** is the declared bytes over the device kernel duration, and **FLOPs %** uses the declared fidelity, else the op's **MATH FIDELITY**, and the op's core count
+  - `full`: DRAM and FLOPs, from the op's shapes (matmuls) or from the work it declares (below). Either figure can still be blank when the trace lacks the inputs the model needs
   - `flops_only`: FLOPs only (convolutions), so **DRAM %** is always blank and **Bound** is never set
   - `none`: Not analysed; **DRAM %** and **FLOPs %** are blank whatever the op's real behaviour, and so is **Bound**, except `HOST` for host (`(torch)`) ops
 
+  Any op whose **ATTRIBUTES** declare its work on one device (`declared_dram_bytes_read`, `declared_dram_bytes_written`, `declared_flops`, optionally `declared_math_fidelity`; `ttnn.generic_op` writes them from `ProgramDescriptor.performance`) is analysed from those numbers, and a declaration overrides the matmul shape model. **DRAM** is the declared bytes over the device kernel duration, and **FLOPs %** uses the declared fidelity, else the op's **MATH FIDELITY**, and the op's core count. A negative or implausibly large declared count is read as undeclared, and a fidelity other than `HiFi4`, `HiFi3`, `HiFi2` or `LoFi` leaves **FLOPs %** blank
 ### Additional Fields
 
 - **Math Fidelity**: Precision configuration used for matrix operations. Utilization is based on the operation's actual core count. Blackhole-family per-core peaks use phase divisors (HiFi4=/4, HiFi3=/3, HiFi2=/2, LoFi=/1). Wormhole uses published chip peaks; HiFi3 is HiFi4×4/3 (LoFi is empirical). Full-chip reference peaks are:

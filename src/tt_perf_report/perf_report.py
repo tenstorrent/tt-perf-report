@@ -505,6 +505,25 @@ class ArchitectureSpec:
             raise ValueError(f"Unknown math fidelity: {math_fidelity}")
         return fidelity_map[math_fidelity]
 
+    def peak_flops(
+        self, math_fidelity: str, core_count: Optional[int]
+    ) -> Optional[float]:
+        """Peak FLOP/s of core_count cores at math_fidelity, or None without a core count."""
+        if core_count is None:
+            return None
+        return self.tflops_per_core(math_fidelity) * 1e12 * core_count
+
+    def dram_percentage(self, dram_speed_gb_s: Optional[float]) -> Optional[float]:
+        """DRAM bandwidth as a percentage of this architecture's peak."""
+        if dram_speed_gb_s is None:
+            return None
+        return dram_speed_gb_s / self.dram_bandwidth_gb_s * 100
+
+
+def duration_seconds(duration_ns: Optional[float]) -> Optional[float]:
+    """A positive duration in seconds, or None: rates over it are meaningless otherwise."""
+    return duration_ns * 1e-9 if duration_ns is not None and duration_ns > 0 else None
+
 
 # Register known architectures.
 # Blackhole-family peaks use phase divisors (HiFi4=/4, HiFi3=/3, HiFi2=/2, LoFi=/1).
@@ -1357,12 +1376,35 @@ class DeclaredRoofline:
     dram_bytes: Optional[int] = None
 
 
-# ATTRIBUTES keys through which an op declares its work on one device (generic_op writes them from
-# ProgramDescriptor.performance); std::nullopt means not declared.
+# ATTRIBUTES keys through which an op declares its work on one device (generic_op
+# writes them from ProgramDescriptor.performance); std::nullopt means not declared.
+DECLARED_PREFIX = "declared_"
 DECLARED_DRAM_BYTES_READ = "declared_dram_bytes_read"
 DECLARED_DRAM_BYTES_WRITTEN = "declared_dram_bytes_written"
 DECLARED_FLOPS = "declared_flops"
 DECLARED_MATH_FIDELITY = "declared_math_fidelity"
+MATH_FIDELITIES = ("HiFi4", "HiFi3", "HiFi2", "LoFi")
+
+# No op does this much work on one device: about 100 s at the peak FLOP rate of
+# any supported chip, or 72 PB of DRAM traffic. A larger or negative declaration
+# is a bug in the op, so it is read as undeclared rather than reported.
+MAX_PLAUSIBLE_DECLARED_COUNT = 1 << 56
+
+
+def get_declared_count(attributes, name):
+    """A declared byte or FLOP count, or None if absent or not plausible."""
+    value = get_optional_int_attribute(attributes, name)
+    if value is None or value < 0 or value > MAX_PLAUSIBLE_DECLARED_COUNT:
+        return None
+    return value
+
+
+def known_math_fidelity(value) -> Optional[str]:
+    """HiFi4, HiFi3, HiFi2 or LoFi from a fidelity cell or attribute, else None."""
+    if value is None or not isinstance(value, str):
+        return None
+    value = value.strip().removeprefix("MathFidelity::")
+    return value if value in MATH_FIDELITIES else None
 
 
 def analyze_declared_roofline(
@@ -1372,50 +1414,42 @@ def analyze_declared_roofline(
     attributes = (
         row["ATTRIBUTES"] if "ATTRIBUTES" in row and pd.notna(row["ATTRIBUTES"]) else ""
     )
-    bytes_read = get_optional_int_attribute(attributes, DECLARED_DRAM_BYTES_READ)
-    bytes_written = get_optional_int_attribute(attributes, DECLARED_DRAM_BYTES_WRITTEN)
-    flop_count = get_optional_int_attribute(attributes, DECLARED_FLOPS)
+    # Almost no op declares anything; skip the attribute scans for those.
+    if not isinstance(attributes, str) or DECLARED_PREFIX not in attributes:
+        return None
+    bytes_read = get_declared_count(attributes, DECLARED_DRAM_BYTES_READ)
+    bytes_written = get_declared_count(attributes, DECLARED_DRAM_BYTES_WRITTEN)
+    flop_count = get_declared_count(attributes, DECLARED_FLOPS)
     if bytes_read is None and bytes_written is None and flop_count is None:
         return None
 
-    math_fidelity = get_attribute_value(attributes, DECLARED_MATH_FIDELITY)
-    if math_fidelity in (None, "std::nullopt"):
-        math_fidelity = row["MATH FIDELITY"] if "MATH FIDELITY" in row else None
-    math_fidelity = (
-        str(math_fidelity).removeprefix("MathFidelity::")
-        if pd.notna(math_fidelity)
-        else None
-    )
+    declared_fidelity = get_attribute_value(attributes, DECLARED_MATH_FIDELITY)
+    if declared_fidelity in (None, "std::nullopt"):
+        math_fidelity = known_math_fidelity(row.get("MATH FIDELITY"))
+    else:
+        math_fidelity = known_math_fidelity(declared_fidelity)
 
     dram_bytes = None
     if bytes_read is not None or bytes_written is not None:
         dram_bytes = (bytes_read or 0) + (bytes_written or 0)
 
     duration_ns, _ = get_analysis_duration_ns(row)
-    if not duration_ns:
+    duration_s = duration_seconds(duration_ns)
+    if duration_s is None:
         return DeclaredRoofline(math_fidelity=math_fidelity, dram_bytes=dram_bytes)
-    duration_s = duration_ns * 1e-9
 
     dram_speed_gb_s = dram_bytes / duration_s / 1e9 if dram_bytes is not None else None
-    dram_percentage = (
-        dram_speed_gb_s / arch_spec.dram_bandwidth_gb_s * 100
-        if dram_speed_gb_s is not None
-        else None
-    )
     flops = flop_count / duration_s if flop_count is not None else None
     flops_percentage = None
-    if flops is not None:
+    if flops is not None and math_fidelity is not None:
         core_count = get_core_count(row, "CORE COUNT", default=arch_spec.worker_cores)
-        try:
-            peak_flops = arch_spec.tflops_per_core(math_fidelity) * 1e12 * core_count
-        except ValueError:
-            peak_flops = None
+        peak_flops = arch_spec.peak_flops(math_fidelity, core_count)
         if peak_flops:
             flops_percentage = flops / peak_flops * 100
 
     return DeclaredRoofline(
         dram_speed_gb_s=dram_speed_gb_s,
-        dram_percentage=dram_percentage,
+        dram_percentage=arch_spec.dram_percentage(dram_speed_gb_s),
         flops=flops,
         flops_percentage=flops_percentage,
         math_fidelity=math_fidelity,
@@ -1436,9 +1470,7 @@ def analyze_matmul(
     input_1_from_dram = "DRAM" in row["INPUT_1_MEMORY"]
 
     duration_ns, _ = get_analysis_duration_ns(row)
-    duration_s = (
-        duration_ns * 1e-9 if duration_ns is not None and duration_ns > 0 else None
-    )
+    duration_s = duration_seconds(duration_ns)
 
     core_count = get_core_count(row, "CORE COUNT")
     math_fidelity = row["MATH FIDELITY"]
@@ -1456,11 +1488,7 @@ def analyze_matmul(
     if is_dram_sharded:
         core_count = arch_spec.dram_sharded_matmul_cores
 
-    peak_flops_value = (
-        arch_spec.tflops_per_core(math_fidelity) * 1e12 * core_count
-        if core_count is not None
-        else None
-    )
+    peak_flops_value = arch_spec.peak_flops(math_fidelity, core_count)
 
     memory_info = f"({row['INPUT_0_DATATYPE']} {row['INPUT_0_MEMORY'].replace('DEV_0_', '')} @ {row['INPUT_1_DATATYPE']} {row['INPUT_1_MEMORY'].replace('DEV_0_', '')} => {row['OUTPUT_0_DATATYPE']} {row['OUTPUT_0_MEMORY'].replace('DEV_0_', '')})"
 
@@ -1605,11 +1633,7 @@ def analyze_matmul(
     else:
         size = f"b={{{batch}}} x {M} x {K} x {N}" if batch > 1 else f"{M} x {K} x {N}"
 
-    dram_percentage = (
-        (dram_speed_gb_s / arch_spec.dram_bandwidth_gb_s) * 100
-        if dram_speed_gb_s is not None
-        else None
-    )
+    dram_percentage = arch_spec.dram_percentage(dram_speed_gb_s)
     flops_percentage = (
         (flops / peak_flops_value) * 100
         if flops is not None and peak_flops_value
@@ -1704,9 +1728,7 @@ def analyze_conv(row, csv_format=CsvFormat.V2, arch_spec: ArchitectureSpec = Non
         arch_spec = ArchitectureSpec.from_name("wormhole")
 
     duration_ns, _ = get_analysis_duration_ns(row)
-    duration_s = (
-        duration_ns * 1e-9 if duration_ns is not None and duration_ns > 0 else None
-    )
+    duration_s = duration_seconds(duration_ns)
 
     # Conv scores against the cores it actually used, as matmul does, rather than
     # against the grid it was given. That is subdevice-safe by construction, so
@@ -1717,11 +1739,7 @@ def analyze_conv(row, csv_format=CsvFormat.V2, arch_spec: ArchitectureSpec = Non
     # Check for DRAM-sharded program config
     attributes = row["ATTRIBUTES"] if pd.notna(row["ATTRIBUTES"]) else ""
 
-    peak_flops_value = (
-        arch_spec.tflops_per_core(math_fidelity) * 1e12 * core_count
-        if core_count is not None
-        else None
-    )
+    peak_flops_value = arch_spec.peak_flops(math_fidelity, core_count)
 
     NHW = get_value_physical_logical(row[get_column_name("OUTPUT_0_Y", csv_format)])
     CH_IN = get_value_physical_logical(row[get_column_name("INPUT_0_X", csv_format)])
