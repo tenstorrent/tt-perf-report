@@ -634,6 +634,29 @@ def test_without_inputs_measured_columns_are_blank(tmp_path):
         assert r["Bound By"] == expected
 
 
+def test_json_has_the_csv_columns(tmp_path):
+    frame = _fixture_frame()
+    frame[measured.FPU_UTIL] = np.where(frame["DEVICE ID"] == 0, 42.5, np.nan)
+    csv_path = tmp_path / "ops.csv"
+    frame.to_csv(csv_path, index=False)
+
+    rows, report = _run(csv_path, tmp_path, no_advice=False, raw_op_codes=True)
+    with open(tmp_path / "report.csv", newline="") as f:
+        headers = next(csv.reader(f))
+
+    assert len(report["ops"]) == len(rows)
+    assert all(list(op) == headers for op in report["ops"])
+    assert headers[-2:] == ["Advice", "Raw OP Code"]
+    assert report["inputs"]["perf_counters"] == [measured.FPU_UTIL]
+    for op, row in zip(report["ops"], rows):
+        for header in headers:
+            if row[header] == "":
+                assert op[header] in (None, ""), header
+        assert op[CSV_COLUMN["FPU Util"]] == (42.5 if row["Device"] == "0" else None)
+        assert isinstance(op["Device"], int)
+        assert isinstance(op["DRAM Sharded"], bool)
+
+
 # ---------------------------------------------------------------- measured cells
 
 

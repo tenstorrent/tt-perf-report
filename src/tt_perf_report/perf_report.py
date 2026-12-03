@@ -5,6 +5,7 @@
 import argparse
 import csv
 import json
+import math
 import os
 import re
 import sys
@@ -3376,41 +3377,42 @@ def plot_stacked_report(
     plt.savefig(output_file)
 
 
+def json_value(cell):
+    """A cell's value as JSON: numpy types as Python ones, NaN and infinity as null."""
+    value = cell.raw_value
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        return float(value) if math.isfinite(value) else None
+    if value is None or isinstance(value, (int, str)):
+        return value
+    return None if pd.isna(value) else str(value)
+
+
 def write_json_report(path, rows, headers, measured_inputs):
-    """Per-op records under the CSV's column names, with a schema tag agents can check."""
-
-    def value(cell):
-        v = cell.raw_value
-        if isinstance(v, (np.integer,)):
-            return int(v)
-        if isinstance(v, (np.floating, float)):
-            return None if pd.isna(v) else float(v)
-        if isinstance(v, (np.bool_,)):
-            return bool(v)
-        return v
-
-    ops = [
-        {
-            report_csv_column_labels.get(h, h): value(op_data[h])
-            for h in headers
-            if h in op_data and isinstance(op_data[h], Cell)
-        }
-        for op_data in rows
+    """
+    Per-op records under the CSV's column names, with a schema tag a consumer
+    can check. Written one op per line rather than built whole, to keep the
+    memory of a large report down.
+    """
+    labels = [
+        (header, report_csv_column_labels.get(header, header)) for header in headers
     ]
-    with open(path, "w") as f:
-        json.dump(
-            {"schema": REPORT_JSON_SCHEMA, "inputs": measured_inputs, "ops": ops},
-            f,
-            indent=1,
-            default=str,
-        )
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f'{{"schema": {json.dumps(REPORT_JSON_SCHEMA)},\n')
+        f.write(f' "inputs": {json.dumps(measured_inputs, allow_nan=False)},\n')
+        f.write(' "ops": [')
+        for index, op_data in enumerate(rows):
+            record = {
+                label: json_value(op_data[header]) if header in op_data else None
+                for header, label in labels
+            }
+            f.write(",\n  " if index else "\n  ")
+            f.write(json.dumps(record, allow_nan=False, ensure_ascii=False))
+        f.write("\n ]}\n")
     print(colored(f"Writing JSON output to {path}", "cyan"))
-
-
-def glob_any(folder, pattern):
-    import glob
-
-    return bool(glob.glob(os.path.join(folder, pattern)))
 
 
 def merge_perf_traces(csv_files: List[str]) -> pd.DataFrame:
@@ -4487,14 +4489,20 @@ def generate_perf_report(
     if has_overlap:
         visible_headers.insert(visible_headers.index("Op-to-Op Gap") + 1, "Overlap")
 
+    # --csv and --json carry the same columns, optional ones included.
+    all_headers = list(csv_headers)
+    if not no_advice:
+        all_headers.append("Advice")
+    if raw_op_codes:
+        all_headers.append("Raw OP Code")
+    if not no_advice and (csv_output_file or json_output_file):
+        for op_data in rows:
+            advice = generate_matmul_advice(op_data) if is_matmul_op(op_data) else ""
+            op_data["Advice"] = Cell(" • ".join(advice))
+
     if json_output_file:
-        write_json_report(json_output_file, rows, csv_headers, measured_inputs)
+        write_json_report(json_output_file, rows, all_headers, measured_inputs)
     if csv_output_file:
-        all_headers = list(csv_headers)
-        if not no_advice:
-            all_headers.append("Advice")
-        if raw_op_codes:
-            all_headers.append("Raw OP Code")
         print(colored(f"Writing CSV output to {csv_output_file}", "cyan"))
         with open(csv_output_file, "w") as f:
             csv_writer = csv.DictWriter(
@@ -4511,11 +4519,6 @@ def generate_perf_report(
                     for header in all_headers
                     if header in op_data
                 }
-                if not no_advice:
-                    advice = (
-                        generate_matmul_advice(op_data) if is_matmul_op(op_data) else ""
-                    )
-                    row["Advice"] = escape_csv_formula(" • ".join(advice))
                 csv_writer.writerow(
                     {report_csv_column_labels.get(k, k): v for k, v in row.items()}
                 )

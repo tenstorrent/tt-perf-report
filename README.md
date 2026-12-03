@@ -193,8 +193,9 @@ list when absent.
 | **Last Chip In**, **Arrival Spread [μs]**, **Last Chip Out**, **Finish Spread [μs]**, **Self Arrival Lead [μs]**, **Chip Sync Error [μs]** | `--sync-host-device` (or SYNCED START/END [ns] columns) | for the same op on every chip, on one clock: the chip that started last and by how much after the first, the chip that finished last, and how long this row's chip started before the last one. The device sync runs at device open and close; Chip Sync Error is how far those two fits disagree at the op, and can reach tens of μs on a long run, so read the arrival columns against it (Bound By does). It is blank when not measured: with the SYNCED columns, or when a device has only one fit |
 | **Bound By** | all of the above, then the modelled roofline | one line per op, the first that applies: `host` for host ops, `DRAM (..% of peak)` from measured DRAM, `math (..% util)` from the counters, `waiting on chip N (.. μs)`, `waiting on CB (..% of compute time)`, `dispatch (gap .. μs > op .. μs)`, then the modelled **Bound** as `DRAM (modelled roofline)`, `math (modelled roofline)` or `DRAM and math (modelled roofline)`, else `unexplained`. Thresholds: 65 % for DRAM and math, a chip lead of at least 2 μs, 20 % of the op and twice the Chip Sync Error, CB waits from 30 % |
 
-The CSV column set and order do not depend on the input, and `--json` writes the same columns per op under the schema
-tag `tt-perf-report/ops/v1`, so a script or an agent can read either without inspecting the file first.
+The CSV column set and order do not depend on the input, and `--json` writes the same columns per op, **Advice** and
+**Raw OP Code** included when enabled, under the schema tag `tt-perf-report/ops/v1`, so a script or an agent can read
+either without inspecting the file first. Blank cells are `null` in the JSON.
 
 ## Examples
 
