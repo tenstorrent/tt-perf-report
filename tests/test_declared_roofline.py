@@ -12,6 +12,8 @@ from tt_perf_report.perf_report import (
     BOUND_ANALYSIS_NONE,
     MAX_PLAUSIBLE_DECLARED_COUNT,
     ArchitectureSpec,
+    Cell,
+    add_derived_columns,
     analyze_declared_roofline,
     analyze_op,
 )
@@ -179,6 +181,59 @@ def test_negative_duration_gives_no_rates():
 
     assert declared.dram_bytes == 1000
     assert declared.dram_speed_gb_s is None
+
+
+def _derived(row):
+    op, _ = analyze_op(row, None, arch_spec=BLACKHOLE)
+    add_derived_columns([op])
+    return op
+
+
+# 5,120,000 bytes in 10 μs is the Blackhole DRAM peak; half the LoFi peak over 10 μs is 50 %.
+_PEAK_BYTES = 5_120_000
+_PEAK_LOFI_FLOPS = int(BLACKHOLE.tflops_per_core("LoFi") * 1e12 * 110 * 10e-6)
+
+
+@pytest.mark.parametrize(
+    "attributes, bound, bound_by",
+    [
+        (
+            _attributes(read=_PEAK_BYTES, flops=0, fidelity="LoFi"),
+            "DRAM",
+            "DRAM (modelled roofline)",
+        ),
+        (
+            _attributes(read=0, flops=_PEAK_LOFI_FLOPS, fidelity="LoFi"),
+            "FLOP",
+            "math (modelled roofline)",
+        ),
+        (
+            _attributes(read=_PEAK_BYTES, flops=_PEAK_LOFI_FLOPS, fidelity="LoFi"),
+            "BOTH",
+            "DRAM and math (modelled roofline)",
+        ),
+        (
+            _attributes(read=_PEAK_BYTES // 10, flops=0, fidelity="LoFi"),
+            "SLOW",
+            "unexplained",
+        ),
+        # One declared figure sets Bound once it reaches the threshold...
+        (_attributes(read=_PEAK_BYTES), "DRAM", "DRAM (modelled roofline)"),
+        (
+            _attributes(flops=_PEAK_LOFI_FLOPS, fidelity="LoFi"),
+            "FLOP",
+            "math (modelled roofline)",
+        ),
+        # ...but below it the undeclared figure could still be the limit.
+        (_attributes(read=_PEAK_BYTES // 10), "", "unexplained"),
+    ],
+)
+def test_declared_bound_and_bound_by(attributes, bound, bound_by):
+    op = _derived(_row(attributes))
+
+    assert op["Bound Analysis"].raw_value == BOUND_ANALYSIS_FULL
+    assert op["Bound"].raw_value == bound
+    assert op["Bound By"].raw_value == bound_by
 
 
 def test_declaration_takes_precedence_over_the_matmul_model(mocker):
