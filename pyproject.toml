@@ -41,3 +41,6 @@ package-dir = {"" = "src"}
 [tool.pytest.ini_options]
 # tests/ holds plain helper modules (overlap_timing) as well as conftest.py.
 pythonpath = ["src", "tests"]
+markers = [
+    "profiler_logs: let the report find a tracy run's .logs folder next to the CSV (off by default in tests)",
+]

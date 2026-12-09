@@ -4,13 +4,25 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 import argparse
 import csv
+import json
+import math
 import os
 import re
 import sys
 import textwrap
 from collections import defaultdict, deque
 from dataclasses import dataclass, replace
-from typing import Any, ClassVar, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import (
+    Any,
+    ClassVar,
+    Dict,
+    FrozenSet,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Union,
+)
 
 try:
     import matplotlib.pyplot as plt
@@ -24,6 +36,7 @@ from enum import Enum
 import numpy as np
 import pandas as pd
 
+from tt_perf_report import measured
 from tt_perf_report.csv_values import (
     AVAILABLE_WORKER_CORE_COUNT_COLUMN,
     core_count_from_value,
@@ -120,7 +133,41 @@ report_csv_column_labels = {
     "FLOPs": "FLOPs [TFLOPs]",
     "FLOPs %": "FLOPs [%]",
     "Overlap": "Overlap [μs]",
+    "DRAM Bytes": "Modelled DRAM Bytes [B]",
+    "Measured DRAM Bytes": "Measured DRAM Bytes [B]",
+    "Measured DRAM": "Measured DRAM [GB/s]",
+    "Measured DRAM %": "Measured DRAM [%]",
+    "FPU Util": "FPU Util [%]",
+    "SFPU Util": "SFPU Util [%]",
+    "Math Util": "Math Util [%]",
+    "Packer Util": "Packer Util [%]",
+    "Unpack Wait": "Math Waiting on Unpack [%]",
+    "Thread Stall": "Thread Stall [%]",
+    "CB Wait": "CB Wait [%]",
+    "Arrival Spread": "Arrival Spread [μs]",
+    "Finish Spread": "Finish Spread [μs]",
+    "Self Arrival Lead": "Self Arrival Lead [μs]",
+    "Chip Sync Error": "Chip Sync Error [μs]",
 }
+
+# Columns of the measured-visibility block, in CSV/JSON order (see README "Measured columns").
+MEASURED_HEADERS = [
+    "DRAM Bytes",
+    "Measured DRAM Bytes",
+    "Measured DRAM",
+    "Measured DRAM %",
+    "Measured/Modelled DRAM",
+    "DRAM Model Mismatch",
+    *(header for _, header in measured.COUNTER_HEADERS),
+    "Last Chip In",
+    "Arrival Spread",
+    "Last Chip Out",
+    "Finish Spread",
+    "Self Arrival Lead",
+    "Chip Sync Error",
+    "Bound By",
+]
+REPORT_JSON_SCHEMA = "tt-perf-report/ops/v1"
 
 
 def detect_csv_format(df):
@@ -218,6 +265,10 @@ class ArchitectureSpec:
     # largest budget observed rather than a grid any row actually reported - a
     # distinction the report has to make when it names the number.
     observed_budgets: Tuple[int, ...] = ()
+
+    # NoC0 x coordinates of the DRAM endpoints, for attributing NoC-trace
+    # transfers to DRAM. Empty when not known for the architecture.
+    dram_noc0_x: FrozenSet[int] = frozenset()
 
     # Registry of known architectures
     _SPECS: ClassVar[Dict[str, "ArchitectureSpec"]] = {}
@@ -463,6 +514,28 @@ class ArchitectureSpec:
             raise ValueError(f"Unknown math fidelity: {math_fidelity}")
         return fidelity_map[math_fidelity]
 
+    def peak_flops(
+        self, math_fidelity: str, core_count: Optional[int]
+    ) -> Optional[float]:
+        """Peak FLOP/s of core_count cores at math_fidelity, or None without a core count."""
+        if core_count is None:
+            return None
+        return self.tflops_per_core(math_fidelity) * 1e12 * core_count
+
+    def dram_percentage(self, dram_speed_gb_s: Optional[float]) -> Optional[float]:
+        """DRAM bandwidth as a percentage of this architecture's peak."""
+        if dram_speed_gb_s is None:
+            return None
+        return dram_speed_gb_s / self.dram_bandwidth_gb_s * 100
+
+
+def duration_seconds(duration_ns: Optional[float]) -> Optional[float]:
+    """A positive duration in seconds, or None: rates over it are meaningless otherwise."""
+    return duration_ns * 1e-9 if duration_ns is not None and duration_ns > 0 else None
+
+
+_BLACKHOLE_DRAM_NOC0_X = frozenset({0, 9})
+
 
 # Register known architectures.
 # Blackhole-family peaks use phase divisors (HiFi4=/4, HiFi3=/3, HiFi2=/2, LoFi=/1).
@@ -478,6 +551,7 @@ ArchitectureSpec.register(
         tflops_hifi3=_wormhole_tflops_hifi4 * 4 / 3,
         tflops_hifi2=148 / 72,
         tflops_lofi=262 / 72,
+        dram_noc0_x=frozenset({0, 5}),
     )
 )
 
@@ -491,6 +565,7 @@ ArchitectureSpec.register(
         tflops_hifi3=4096 * 1.35 / 1000 / 3,
         tflops_hifi2=4096 * 1.35 / 1000 / 2,
         tflops_lofi=4096 * 1.35 / 1000,
+        dram_noc0_x=_BLACKHOLE_DRAM_NOC0_X,
     )
 )
 
@@ -504,6 +579,7 @@ ArchitectureSpec.register(
         tflops_hifi3=4096 * 1.35 / 1000 / 3,
         tflops_hifi2=4096 * 1.35 / 1000 / 2,
         tflops_lofi=4096 * 1.35 / 1000,
+        dram_noc0_x=_BLACKHOLE_DRAM_NOC0_X,
     )
 )
 
@@ -517,6 +593,7 @@ ArchitectureSpec.register(
         tflops_hifi3=4096 * 1.35 / 1000 / 3,
         tflops_hifi2=4096 * 1.35 / 1000 / 2,
         tflops_lofi=4096 * 1.35 / 1000,
+        dram_noc0_x=_BLACKHOLE_DRAM_NOC0_X,
     )
 )
 
@@ -1303,6 +1380,103 @@ class MatmulAnalysis(NamedTuple):
     sparse_active_source: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class DeclaredRoofline:
+    """DRAM and FLOPs figures of an op from the work it declares, not from its shapes."""
+
+    dram_speed_gb_s: Optional[float] = None
+    dram_percentage: Optional[float] = None
+    flops: Optional[float] = None
+    flops_percentage: Optional[float] = None
+    math_fidelity: Optional[str] = None
+    dram_bytes: Optional[int] = None
+
+
+# ATTRIBUTES keys through which an op declares its work on one device (generic_op
+# writes them from ProgramDescriptor.performance); std::nullopt means not declared.
+DECLARED_PREFIX = "declared_"
+DECLARED_DRAM_BYTES_READ = "declared_dram_bytes_read"
+DECLARED_DRAM_BYTES_WRITTEN = "declared_dram_bytes_written"
+DECLARED_FLOPS = "declared_flops"
+DECLARED_MATH_FIDELITY = "declared_math_fidelity"
+MATH_FIDELITIES = ("HiFi4", "HiFi3", "HiFi2", "LoFi")
+
+# No op does this much work on one device: about 100 s at the peak FLOP rate of
+# any supported chip, or 72 PB of DRAM traffic. A larger or negative declaration
+# is a bug in the op, so it is read as undeclared rather than reported.
+MAX_PLAUSIBLE_DECLARED_COUNT = 1 << 56
+
+# Per-op key, not a report column: whether DRAM % and FLOPs % came from the
+# op's declared work rather than from its shapes.
+DECLARED_KEY = "Declared Work"
+
+
+def get_declared_count(attributes, name):
+    """A declared byte or FLOP count, or None if absent or not plausible."""
+    value = get_optional_int_attribute(attributes, name)
+    if value is None or value < 0 or value > MAX_PLAUSIBLE_DECLARED_COUNT:
+        return None
+    return value
+
+
+def known_math_fidelity(value) -> Optional[str]:
+    """HiFi4, HiFi3, HiFi2 or LoFi from a fidelity cell or attribute, else None."""
+    if value is None or not isinstance(value, str):
+        return None
+    value = value.strip().removeprefix("MathFidelity::")
+    return value if value in MATH_FIDELITIES else None
+
+
+def analyze_declared_roofline(
+    row, arch_spec: ArchitectureSpec
+) -> Optional[DeclaredRoofline]:
+    """The op's DRAM and FLOPs utilization from its declared work, or None if it declares none."""
+    attributes = (
+        row["ATTRIBUTES"] if "ATTRIBUTES" in row and pd.notna(row["ATTRIBUTES"]) else ""
+    )
+    # Almost no op declares anything; skip the attribute scans for those.
+    if not isinstance(attributes, str) or DECLARED_PREFIX not in attributes:
+        return None
+    bytes_read = get_declared_count(attributes, DECLARED_DRAM_BYTES_READ)
+    bytes_written = get_declared_count(attributes, DECLARED_DRAM_BYTES_WRITTEN)
+    flop_count = get_declared_count(attributes, DECLARED_FLOPS)
+    if bytes_read is None and bytes_written is None and flop_count is None:
+        return None
+
+    declared_fidelity = get_attribute_value(attributes, DECLARED_MATH_FIDELITY)
+    if declared_fidelity in (None, "std::nullopt"):
+        math_fidelity = known_math_fidelity(row.get("MATH FIDELITY"))
+    else:
+        math_fidelity = known_math_fidelity(declared_fidelity)
+
+    dram_bytes = None
+    if bytes_read is not None or bytes_written is not None:
+        dram_bytes = (bytes_read or 0) + (bytes_written or 0)
+
+    duration_ns, _ = get_analysis_duration_ns(row)
+    duration_s = duration_seconds(duration_ns)
+    if duration_s is None:
+        return DeclaredRoofline(math_fidelity=math_fidelity, dram_bytes=dram_bytes)
+
+    dram_speed_gb_s = dram_bytes / duration_s / 1e9 if dram_bytes is not None else None
+    flops = flop_count / duration_s if flop_count is not None else None
+    flops_percentage = None
+    if flops is not None and math_fidelity is not None:
+        core_count = get_core_count(row, "CORE COUNT", default=arch_spec.worker_cores)
+        peak_flops = arch_spec.peak_flops(math_fidelity, core_count)
+        if peak_flops:
+            flops_percentage = flops / peak_flops * 100
+
+    return DeclaredRoofline(
+        dram_speed_gb_s=dram_speed_gb_s,
+        dram_percentage=arch_spec.dram_percentage(dram_speed_gb_s),
+        flops=flops,
+        flops_percentage=flops_percentage,
+        math_fidelity=math_fidelity,
+        dram_bytes=dram_bytes,
+    )
+
+
 def analyze_matmul(
     row,
     csv_format=CsvFormat.V2,
@@ -1316,9 +1490,7 @@ def analyze_matmul(
     input_1_from_dram = "DRAM" in row["INPUT_1_MEMORY"]
 
     duration_ns, _ = get_analysis_duration_ns(row)
-    duration_s = (
-        duration_ns * 1e-9 if duration_ns is not None and duration_ns > 0 else None
-    )
+    duration_s = duration_seconds(duration_ns)
 
     core_count = get_core_count(row, "CORE COUNT")
     math_fidelity = row["MATH FIDELITY"]
@@ -1336,11 +1508,7 @@ def analyze_matmul(
     if is_dram_sharded:
         core_count = arch_spec.dram_sharded_matmul_cores
 
-    peak_flops_value = (
-        arch_spec.tflops_per_core(math_fidelity) * 1e12 * core_count
-        if core_count is not None
-        else None
-    )
+    peak_flops_value = arch_spec.peak_flops(math_fidelity, core_count)
 
     memory_info = f"({row['INPUT_0_DATATYPE']} {row['INPUT_0_MEMORY'].replace('DEV_0_', '')} @ {row['INPUT_1_DATATYPE']} {row['INPUT_1_MEMORY'].replace('DEV_0_', '')} => {row['OUTPUT_0_DATATYPE']} {row['OUTPUT_0_MEMORY'].replace('DEV_0_', '')})"
 
@@ -1485,11 +1653,7 @@ def analyze_matmul(
     else:
         size = f"b={{{batch}}} x {M} x {K} x {N}" if batch > 1 else f"{M} x {K} x {N}"
 
-    dram_percentage = (
-        (dram_speed_gb_s / arch_spec.dram_bandwidth_gb_s) * 100
-        if dram_speed_gb_s is not None
-        else None
-    )
+    dram_percentage = arch_spec.dram_percentage(dram_speed_gb_s)
     flops_percentage = (
         (flops / peak_flops_value) * 100
         if flops is not None and peak_flops_value
@@ -1584,9 +1748,7 @@ def analyze_conv(row, csv_format=CsvFormat.V2, arch_spec: ArchitectureSpec = Non
         arch_spec = ArchitectureSpec.from_name("wormhole")
 
     duration_ns, _ = get_analysis_duration_ns(row)
-    duration_s = (
-        duration_ns * 1e-9 if duration_ns is not None and duration_ns > 0 else None
-    )
+    duration_s = duration_seconds(duration_ns)
 
     # Conv scores against the cores it actually used, as matmul does, rather than
     # against the grid it was given. That is subdevice-safe by construction, so
@@ -1597,11 +1759,7 @@ def analyze_conv(row, csv_format=CsvFormat.V2, arch_spec: ArchitectureSpec = Non
     # Check for DRAM-sharded program config
     attributes = row["ATTRIBUTES"] if pd.notna(row["ATTRIBUTES"]) else ""
 
-    peak_flops_value = (
-        arch_spec.tflops_per_core(math_fidelity) * 1e12 * core_count
-        if core_count is not None
-        else None
-    )
+    peak_flops_value = arch_spec.peak_flops(math_fidelity, core_count)
 
     NHW = get_value_physical_logical(row[get_column_name("OUTPUT_0_Y", csv_format)])
     CH_IN = get_value_physical_logical(row[get_column_name("INPUT_0_X", csv_format)])
@@ -1686,6 +1844,57 @@ def overlap_cells(overlap_ns, busy_ns):
 def idle_cell(idle_ns):
     """The Idle Time cell for one op, from nanoseconds; blank when unmeasured."""
     return Cell(idle_ns / 1000 if idle_ns is not None else None, unit="μs", decimals=0)
+
+
+def us_from_ns(ns: Optional[float]) -> Optional[float]:
+    return ns / 1000 if ns is not None else None
+
+
+def analyze_measured(row, output, arch_spec):
+    """
+    Cells of the measured block: NoC-trace DRAM bytes, perf counters, sum-zone
+    CB waits and chip arrival. Rates come from annotate_measured, which divided
+    each device's figures by that device's own duration before merging.
+    """
+    cells = {}
+    read = get_numeric_value(row, measured.MEAS_DRAM_READ)
+    write = get_numeric_value(row, measured.MEAS_DRAM_WRITE)
+    total = None if read is None and write is None else (read or 0) + (write or 0)
+    speed = get_numeric_value(row, measured.MEAS_DRAM_GB_S)
+    cells["Measured DRAM Bytes"] = Cell(int(total) if total is not None else None)
+    cells["Measured DRAM"] = Cell(speed, unit="GB/s", decimals=0)
+    cells["Measured DRAM %"] = Cell(
+        arch_spec.dram_percentage(speed), unit="%", decimals=1
+    )
+    modelled = output["DRAM Bytes"].raw_value
+    ratio = total / modelled if total is not None and modelled else None
+    if ratio is not None:
+        mismatch = abs(ratio - 1) > measured.DRAM_MODEL_MISMATCH
+    elif total is not None and modelled == 0:
+        # A zero-byte model has no ratio, but any measured traffic contradicts it.
+        mismatch = total > 0
+    else:
+        mismatch = None
+    cells["Measured/Modelled DRAM"] = Cell(ratio, decimals=2)
+    cells["DRAM Model Mismatch"] = Cell(mismatch)
+    counters = measured.counter_values(row)
+    for key, header in measured.COUNTER_HEADERS:
+        cells[header] = Cell(counters[key], unit="%", decimals=1)
+    last_in = get_int(row, measured.XCHIP_LAST_IN)
+    last_out = get_int(row, measured.XCHIP_LAST_OUT)
+    cells["Last Chip In"] = Cell(last_in)
+    cells["Last Chip Out"] = Cell(last_out)
+    for header, column in (
+        ("Arrival Spread", measured.XCHIP_IN_SPREAD),
+        ("Finish Spread", measured.XCHIP_OUT_SPREAD),
+        ("Self Arrival Lead", measured.XCHIP_SELF_WAIT),
+        ("Chip Sync Error", measured.XCHIP_SYNC_ERROR),
+    ):
+        cells[header] = Cell(
+            us_from_ns(get_numeric_value(row, column)), unit="μs", decimals=1
+        )
+    cells["Bound By"] = Cell("")
+    return cells
 
 
 def analyze_op(
@@ -1808,7 +2017,24 @@ def analyze_op(
     # otherwise leave the same blank cells.
     bound_analysis = BOUND_ANALYSIS_NONE
 
-    if "Matmul" in op_code.raw_value:
+    declared = analyze_declared_roofline(row, arch_spec)
+    if declared is not None:
+        # The op's own declaration takes precedence over a model inferred from its shapes
+        bound_analysis = BOUND_ANALYSIS_FULL
+        dram_speed = Cell(declared.dram_speed_gb_s, unit="GB/s", decimals=0)
+        dram_percentage = Cell(declared.dram_percentage, unit="%", decimals=1)
+        flops = Cell(
+            declared.flops / 1e12 if declared.flops is not None else None,
+            unit="TFLOPs",
+            decimals=1,
+        )
+        flops_percentage = Cell(declared.flops_percentage, unit="%", decimals=1)
+        dram_bytes = Cell(declared.dram_bytes)
+        if declared.math_fidelity:
+            math_fidelity_cell = Cell(
+                f"{declared.math_fidelity} {math_fidelity}".strip()
+            )
+    elif "Matmul" in op_code.raw_value:
         bound_analysis = BOUND_ANALYSIS_FULL
         matmul = analyze_matmul(row, csv_format, arch_spec, active_experts)
         is_dram_sharded = matmul.is_dram_sharded
@@ -1902,6 +2128,7 @@ def analyze_op(
         # name would only print an unclassified-operation warning.
         "Op Category": Cell(None),
         "Bound Analysis": Cell(bound_analysis),
+        DECLARED_KEY: Cell(declared is not None),
     }
 
     input_0_memory = Cell(
@@ -1927,6 +2154,7 @@ def analyze_op(
         if match:
             out_subblock_w = Cell(int(match.group(1)))
 
+    output.update(analyze_measured(row, output, arch_spec))
     output["Input 0 Memory"] = input_0_memory
     output["Inner Dim Block Size"] = in0_block_w
     output["Output Subblock H"] = out_subblock_h
@@ -2072,6 +2300,60 @@ def gap_time(rows):
     return sum(visible_gap(op_data) for op_data in rows)
 
 
+# The Bound cells a modelled roofline can explain an op with, as Bound By names them.
+MODELLED_BOUND_BY = {"DRAM": "DRAM", "FLOP": "math", "BOTH": "DRAM and math"}
+
+
+def verdict(op_data):
+    """The per-op "Bound By" line: measured DRAM, then math, then waiting on a chip or a CB, then dispatch."""
+    if op_data.get("Bound") is not None and op_data["Bound"].raw_value == "HOST":
+        return "host"
+
+    def raw(header):
+        return op_data[header].raw_value if header in op_data else None
+
+    def ns(header):
+        return raw(header) * 1000 if raw(header) is not None else None
+
+    gap_ns = ns("Op-to-Op Gap")
+    return measured.bound_by(
+        device=raw("Device"),
+        duration_ns=ns("Device Time"),
+        gap_ns=gap_ns if gap_ns is not None and gap_ns > 0 else None,
+        dram_pct=raw("Measured DRAM %"),
+        counters={key: raw(header) for key, header in measured.COUNTER_HEADERS},
+        last_in=raw("Last Chip In"),
+        self_lead_ns=ns("Self Arrival Lead"),
+        sync_error_ns=ns("Chip Sync Error"),
+        declared_bound=MODELLED_BOUND_BY.get(raw("Bound"), ""),
+    )
+
+
+def roofline_bound(dram_percentage, flops_percentage, declared=False):
+    """
+    The Bound cell from DRAM % and FLOPs %, or None when they cannot set it.
+
+    A shape model needs both figures. An op that declares only its bytes or
+    only its FLOPs is still bound by that one figure once it reaches the
+    threshold, but below it nothing says the other resource is not the limit.
+    """
+    threshold = measured.BOUND_THRESHOLD_PCT
+    # 0.0% is a measurement, not a missing value, so test for None rather than truthiness.
+    if dram_percentage is not None and flops_percentage is not None:
+        if dram_percentage >= threshold and flops_percentage >= threshold:
+            return "BOTH"
+        if dram_percentage >= threshold:
+            return "DRAM"
+        if flops_percentage >= threshold:
+            return "FLOP"
+        return "SLOW"
+    if declared and dram_percentage is not None and dram_percentage >= threshold:
+        return "DRAM"
+    if declared and flops_percentage is not None and flops_percentage >= threshold:
+        return "FLOP"
+    return None
+
+
 def add_derived_columns(rows):
     total_duration = summed_op_time(rows) + gap_time(rows)
     for op_data in rows:
@@ -2097,21 +2379,18 @@ def add_derived_columns(rows):
 
         # Only the full roofline model yields both figures; analyze_op records which model ran.
         if op_data["Bound Analysis"].raw_value == BOUND_ANALYSIS_FULL:
-            dram_percentage = op_data["DRAM %"].raw_value
-            flops_percentage = op_data["FLOPs %"].raw_value
-            # 0.0% is a measurement, not a missing value, so test for None rather than truthiness.
-            if dram_percentage is not None and flops_percentage is not None:
-                if dram_percentage >= 65 and flops_percentage >= 65:
-                    op_data["Bound"] = Cell("BOTH")
-                elif dram_percentage >= 65:
-                    op_data["Bound"] = Cell("DRAM")
-                elif flops_percentage >= 65:
-                    op_data["Bound"] = Cell("FLOP")
-                else:
-                    op_data["Bound"] = Cell("SLOW")
+            bound = roofline_bound(
+                op_data["DRAM %"].raw_value,
+                op_data["FLOPs %"].raw_value,
+                declared=bool(op_data.get(DECLARED_KEY, Cell(False)).raw_value),
+            )
+            if bound is not None:
+                op_data["Bound"] = Cell(bound)
         elif is_host_op(op_data):
             op_data["Bound"] = Cell("HOST")
             op_data["Device Time"] = Cell(None)
+        if "Bound By" in op_data and not is_signpost_op(op_data):
+            op_data["Bound By"] = Cell(verdict(op_data))
 
 
 def calculate_overall_dram_roofline(rows, busy_us=None):
@@ -3098,6 +3377,44 @@ def plot_stacked_report(
     plt.savefig(output_file)
 
 
+def json_value(cell):
+    """A cell's value as JSON: numpy types as Python ones, NaN and infinity as null."""
+    value = cell.raw_value
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        return float(value) if math.isfinite(value) else None
+    if value is None or isinstance(value, (int, str)):
+        return value
+    return None if pd.isna(value) else str(value)
+
+
+def write_json_report(path, rows, headers, measured_inputs):
+    """
+    Per-op records under the CSV's column names, with a schema tag a consumer
+    can check. Written one op per line rather than built whole, to keep the
+    memory of a large report down.
+    """
+    labels = [
+        (header, report_csv_column_labels.get(header, header)) for header in headers
+    ]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f'{{"schema": {json.dumps(REPORT_JSON_SCHEMA)},\n')
+        f.write(f' "inputs": {json.dumps(measured_inputs, allow_nan=False)},\n')
+        f.write(' "ops": [')
+        for index, op_data in enumerate(rows):
+            record = {
+                label: json_value(op_data[header]) if header in op_data else None
+                for header, label in labels
+            }
+            f.write(",\n  " if index else "\n  ")
+            f.write(json.dumps(record, allow_nan=False, ensure_ascii=False))
+        f.write("\n ]}\n")
+    print(colored(f"Writing JSON output to {path}", "cyan"))
+
+
 def merge_perf_traces(csv_files: List[str]) -> pd.DataFrame:
     merged_frames = []
     num_devices_per_system = None
@@ -3152,7 +3469,15 @@ def merge_perf_traces(csv_files: List[str]) -> pd.DataFrame:
                 df.loc[usable_id_mask, "DEVICE ID"] + device_offset
             )
 
-        merged_frames.append(df)
+        # The measured inputs of each file name its own device ids.
+        merged_frames.append(
+            df.assign(
+                **{
+                    measured.SOURCE_FILE_COLUMN: file_index,
+                    measured.DEVICE_OFFSET_COLUMN: device_offset,
+                }
+            )
+        )
 
     return pd.concat(merged_frames, ignore_index=True)
 
@@ -3430,6 +3755,10 @@ def main():
         args.stacked_csv,
         args.no_merge_devices,
         args.active_experts,
+        noc_traces=args.noc_traces,
+        sync_file=args.sync_file,
+        json_output_file=args.json,
+        auto_logs=not args.no_auto_logs,
     )
 
 
@@ -3559,6 +3888,28 @@ def parse_args():
         default=None,
         help="Active experts per input batch group for SparseMatmul rows whose CSV attributes do not include numeric nnz",
     )
+    parser.add_argument(
+        "--noc-traces",
+        metavar="DIR",
+        help="Folder of NoC traces (python -m tracy --collect-noc-traces) for the Measured DRAM columns; default: "
+        "the .logs folder of the tracy run that wrote the CSV",
+    )
+    parser.add_argument(
+        "--sync-file",
+        metavar="FILE",
+        help="sync_device_info.csv (python -m tracy --sync-host-device) for the chip arrival columns; default: from "
+        "the same .logs folder",
+    )
+    parser.add_argument(
+        "--no-auto-logs",
+        action="store_true",
+        help="Do not look for NoC traces and the sync file next to the CSV",
+    )
+    parser.add_argument(
+        "--json",
+        metavar="FILE",
+        help="Also write the per-op report as JSON (schema tt-perf-report/ops/v1, the CSV's columns)",
+    )
 
     args = parser.parse_args()
 
@@ -3589,6 +3940,80 @@ def parse_args():
     return args, id_range
 
 
+def describe_measured_input(entry):
+    if "columns" in entry:
+        return " and ".join(entry["columns"]) + " columns"
+    counts = ", ".join(
+        f"{entry[key]} {key}" for key in ("programs", "devices") if key in entry
+    )
+    return f"{entry['path']} next to {entry['csv']} ({counts})"
+
+
+def annotate_measured_inputs(
+    df,
+    csv_files,
+    arch_spec,
+    valid_duration,
+    id_range=None,
+    noc_traces=None,
+    sync_file=None,
+    auto_logs=True,
+):
+    """
+    Find each input CSV's measured inputs and add the measured columns to the
+    per-device frame. --noc-traces and --sync-file name one run's files, so
+    with several CSVs they apply to the first and the rest use their own .logs.
+    Returns the inputs used, as --json lists them.
+    """
+    if len(csv_files) > 1 and (noc_traces or sync_file):
+        print(
+            colored(
+                "--noc-traces and --sync-file apply to the first CSV; the others use their own .logs.",
+                "yellow",
+            )
+        )
+    sources = []
+    for index, csv_path in enumerate(csv_files):
+        given_noc, given_sync = (noc_traces, sync_file) if index == 0 else (None, None)
+        if auto_logs:
+            sources.append(measured.discover_source(csv_path, given_noc, given_sync))
+        else:
+            sources.append(measured.MeasuredSource(csv_path, given_noc, given_sync))
+
+    duration_ns = np.where(
+        valid_duration, finite_float_column(df, "DEVICE KERNEL DURATION [ns]"), np.nan
+    )
+    # Only rows an op in the id range can report need their NoC traces: a
+    # merged op takes its measured figures from the row whose ID it keeps.
+    wanted = None
+    if id_range and "ORIGINAL_ROW" in df.columns:
+        start, end = id_range
+        original_rows = df["ORIGINAL_ROW"].to_numpy()
+        wanted = np.ones(len(df), dtype=bool)
+        if start is not None:
+            wanted &= original_rows >= start
+        if end is not None:
+            wanted &= original_rows <= end
+
+    inputs = measured.annotate_measured(
+        df,
+        sources,
+        arch_spec.dram_noc0_x,
+        duration_ns,
+        wanted,
+        warn=lambda message: print(colored(message, "yellow")),
+    )
+    for name in ("noc_traces", "chip_sync"):
+        for entry in inputs[name]:
+            print(
+                colored(
+                    f"Measured columns: {name} from {describe_measured_input(entry)}",
+                    "cyan",
+                )
+            )
+    return inputs
+
+
 def generate_perf_report(
     csv_files,
     start_signpost,
@@ -3612,6 +4037,10 @@ def generate_perf_report(
     stacked_csv,
     no_merge_devices,
     active_experts=None,
+    noc_traces=None,
+    sync_file=None,
+    json_output_file=None,
+    auto_logs=True,
 ):
     # Handle backward compatibility and convert new arguments to internal logic
     # Priority: new arguments > legacy arguments
@@ -3715,6 +4144,16 @@ def generate_perf_report(
     )
     df.insert(len(df.columns), DURATION_VALID_COLUMN, valid_duration)
     annotate_overlap(df, valid_duration)
+    measured_inputs = annotate_measured_inputs(
+        df,
+        csv_files,
+        arch_spec,
+        valid_duration,
+        id_range,
+        noc_traces,
+        sync_file,
+        auto_logs,
+    )
     # The per-device rows, for re-measuring overlap after an id range and for
     # per-device totals once rows are merged - only the columns those read, so
     # the full pre-merge frame is not kept alive for the rest of the run.
@@ -4033,6 +4472,7 @@ def generate_perf_report(
         "Bound Analysis",
         "Overlap",
         DEVICE_ROW_IDS_HEADER,
+        *MEASURED_HEADERS,
     ]
 
     # The CSV is a machine-readable contract for downstream consumers, so its
@@ -4049,12 +4489,20 @@ def generate_perf_report(
     if has_overlap:
         visible_headers.insert(visible_headers.index("Op-to-Op Gap") + 1, "Overlap")
 
+    # --csv and --json carry the same columns, optional ones included.
+    all_headers = list(csv_headers)
+    if not no_advice:
+        all_headers.append("Advice")
+    if raw_op_codes:
+        all_headers.append("Raw OP Code")
+    if not no_advice and (csv_output_file or json_output_file):
+        for op_data in rows:
+            advice = generate_matmul_advice(op_data) if is_matmul_op(op_data) else ""
+            op_data["Advice"] = Cell(" • ".join(advice))
+
+    if json_output_file:
+        write_json_report(json_output_file, rows, all_headers, measured_inputs)
     if csv_output_file:
-        all_headers = list(csv_headers)
-        if not no_advice:
-            all_headers.append("Advice")
-        if raw_op_codes:
-            all_headers.append("Raw OP Code")
         print(colored(f"Writing CSV output to {csv_output_file}", "cyan"))
         with open(csv_output_file, "w") as f:
             csv_writer = csv.DictWriter(
@@ -4071,11 +4519,6 @@ def generate_perf_report(
                     for header in all_headers
                     if header in op_data
                 }
-                if not no_advice:
-                    advice = (
-                        generate_matmul_advice(op_data) if is_matmul_op(op_data) else ""
-                    )
-                    row["Advice"] = escape_csv_formula(" • ".join(advice))
                 csv_writer.writerow(
                     {report_csv_column_labels.get(k, k): v for k, v in row.items()}
                 )
