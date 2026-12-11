@@ -95,13 +95,13 @@ This is particularly useful for:
 tt-perf-report-compare before.csv after.csv
 ```
 
-Each input can be a raw profiler trace (it is first run through the default report) or a CSV written by `tt-perf-report --csv`, so signpost and `--id-range` choices made for that report carry over. Ops are matched on their op code, which includes the matmul shape, using a longest-common-subsequence alignment, so ops added, removed or fused by the change are listed as unmatched instead of shifting every later pairing. A matched op whose input memory, math fidelity, data types or core count changed has the change listed next to its timing.
+Each input can be a raw profiler trace (it is first run through the default report) or a CSV written by `tt-perf-report --csv`, so signpost and `--id-range` choices made for that report carry over. Ops are matched in report order on their op code, which includes the matmul and convolution shape, using a longest-common-subsequence alignment, so ops added, removed or fused by the change are listed as unmatched instead of shifting every later pairing. A convolution's tuning block (`[ABH=..|.. ADB SR]`) is not part of the match. A matched op whose tuning, input memory, math fidelity, data types or core count changed has the change listed next to its timing.
 
 - `--top N`: matched ops to list, largest absolute change first (default: 15)
 - `--csv FILENAME`: write every matched op's baseline and candidate device time and change
 - `--max-regression PCT`: exit with status 1 when the candidate's total device time is more than `PCT` percent above the baseline's, so the comparison can gate a CI job
 
-Totals are summed op device time and summed op-to-op gaps, with negative gaps counted as zero, as in the report. Compare reports with devices merged (the default); a `--no-merge-devices` report is rejected.
+Totals are summed op device time and summed op-to-op gaps, with negative gaps counted as zero, as in the report. Compare reports with devices merged (the default). A `--no-merge-devices` report, a multi-device report from before 1.6.0 (which cannot show whether its devices were merged), or a capture with no op device time is an input error (exit status 2).
 
 ## Understanding the Performance Report
 
