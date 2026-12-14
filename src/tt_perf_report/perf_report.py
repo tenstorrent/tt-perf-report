@@ -254,6 +254,7 @@ class ArchitectureSpec:
 
     @classmethod
     def is_registered(cls, arch_name: Optional[str]) -> bool:
+        """Whether arch_name, or an alias of it, has a registered spec."""
         return cls.normalize_name(arch_name) in cls._SPECS
 
     @classmethod
@@ -281,8 +282,24 @@ class ArchitectureSpec:
 
     @property
     def has_peaks(self) -> bool:
-        """Whether this spec has the peaks FLOPs %, DRAM % and Bound need."""
+        """
+        Whether this spec has the peaks FLOPs %, DRAM % and Bound need. Every
+        registered spec has all of them and unregistered() clears all of them,
+        so one field stands for the rest.
+        """
         return self.dram_bandwidth_gb_s is not None
+
+    def peak_flops(self, math_fidelity: str, core_count: Optional[int]) -> Optional[float]:
+        """Peak FLOP/s for core_count cores at math_fidelity, or None without peaks."""
+        if core_count is None or not self.has_peaks:
+            return None
+        return self.tflops_per_core(math_fidelity) * 1e12 * core_count
+
+    def dram_percentage(self, dram_speed_gb_s: Optional[float]) -> Optional[float]:
+        """dram_speed_gb_s as a percentage of peak DRAM bandwidth, or None without peaks."""
+        if dram_speed_gb_s is None or not self.has_peaks:
+            return None
+        return dram_speed_gb_s / self.dram_bandwidth_gb_s * 100
 
     @classmethod
     def from_name(
@@ -482,7 +499,12 @@ class ArchitectureSpec:
         return WorkerCoreBudgets(largest_budget, tuple(unique_counts))
 
     @classmethod
-    def from_df(cls, df, arch_name: Optional[str] = None) -> "ArchitectureSpec":
+    def from_df(
+        cls,
+        df,
+        arch_name: Optional[str] = None,
+        arch_from_csv: Optional[bool] = None,
+    ) -> "ArchitectureSpec":
         """
         Create ArchitectureSpec from CSV DataFrame.
 
@@ -491,19 +513,23 @@ class ArchitectureSpec:
             arch_name: Optional architecture/SKU override. An unknown override is
                 an error; an unknown DEVICE ARCH is a warning, and gives a spec
                 without peaks (see unregistered).
+            arch_from_csv: Whether arch_name was read from DEVICE ARCH by the
+                caller, which saves reading the column, and its warnings, twice.
+                Defaults to whether arch_name was omitted.
 
         Returns:
             ArchitectureSpec instance with appropriate configuration
         """
-        from_csv = arch_name is None
+        if arch_from_csv is None:
+            arch_from_csv = arch_name is None
         arch_name = arch_name or cls._get_arch_name_from_df(df)
 
         budgets = cls._get_worker_core_count_from_df(df, arch_name)
 
-        if from_csv and not cls.is_registered(arch_name):
+        if arch_from_csv and not cls.is_registered(arch_name):
             print(
                 colored(
-                    f"Warning: no spec for architecture '{arch_name}' named in DEVICE ARCH. "
+                    f"Warning: no spec for architecture '{cls.normalize_name(arch_name)}' named in DEVICE ARCH. "
                     "FLOPs %, DRAM % and Bound are left blank; pass --arch to report "
                     "against a known architecture.",
                     "yellow",
@@ -1403,11 +1429,7 @@ def analyze_matmul(
     if is_dram_sharded and arch_spec.has_peaks:
         core_count = arch_spec.dram_sharded_matmul_cores
 
-    peak_flops_value = (
-        arch_spec.tflops_per_core(math_fidelity) * 1e12 * core_count
-        if core_count is not None and arch_spec.has_peaks
-        else None
-    )
+    peak_flops_value = arch_spec.peak_flops(math_fidelity, core_count)
 
     memory_info = f"({row['INPUT_0_DATATYPE']} {row['INPUT_0_MEMORY'].replace('DEV_0_', '')} @ {row['INPUT_1_DATATYPE']} {row['INPUT_1_MEMORY'].replace('DEV_0_', '')} => {row['OUTPUT_0_DATATYPE']} {row['OUTPUT_0_MEMORY'].replace('DEV_0_', '')})"
 
@@ -1552,11 +1574,7 @@ def analyze_matmul(
     else:
         size = f"b={{{batch}}} x {M} x {K} x {N}" if batch > 1 else f"{M} x {K} x {N}"
 
-    dram_percentage = (
-        (dram_speed_gb_s / arch_spec.dram_bandwidth_gb_s) * 100
-        if dram_speed_gb_s is not None and arch_spec.has_peaks
-        else None
-    )
+    dram_percentage = arch_spec.dram_percentage(dram_speed_gb_s)
     flops_percentage = (
         (flops / peak_flops_value) * 100
         if flops is not None and peak_flops_value
@@ -1664,11 +1682,7 @@ def analyze_conv(row, csv_format=CsvFormat.V2, arch_spec: ArchitectureSpec = Non
     # Check for DRAM-sharded program config
     attributes = row["ATTRIBUTES"] if pd.notna(row["ATTRIBUTES"]) else ""
 
-    peak_flops_value = (
-        arch_spec.tflops_per_core(math_fidelity) * 1e12 * core_count
-        if core_count is not None and arch_spec.has_peaks
-        else None
-    )
+    peak_flops_value = arch_spec.peak_flops(math_fidelity, core_count)
 
     NHW = get_value_physical_logical(row[get_column_name("OUTPUT_0_Y", csv_format)])
     CH_IN = get_value_physical_logical(row[get_column_name("INPUT_0_X", csv_format)])
@@ -1876,10 +1890,7 @@ def analyze_op(
     bound_analysis = BOUND_ANALYSIS_NONE
 
     if "Matmul" in op_code.raw_value:
-        # No roofline model runs without the architecture's peaks.
-        bound_analysis = (
-            BOUND_ANALYSIS_FULL if arch_spec.has_peaks else BOUND_ANALYSIS_NONE
-        )
+        bound_analysis = BOUND_ANALYSIS_FULL
         matmul = analyze_matmul(row, csv_format, arch_spec, active_experts)
         is_dram_sharded = matmul.is_dram_sharded
         is_sparse_matmul = matmul.is_sparse_matmul
@@ -1911,9 +1922,7 @@ def analyze_op(
             else None
         )
     elif any(x in op_code.raw_value for x in ["OptimizedConvNew", "Conv2d"]):
-        bound_analysis = (
-            BOUND_ANALYSIS_FLOPS_ONLY if arch_spec.has_peaks else BOUND_ANALYSIS_NONE
-        )
+        bound_analysis = BOUND_ANALYSIS_FLOPS_ONLY
         (
             flops,
             flops_percentage,
@@ -1941,6 +1950,9 @@ def analyze_op(
         dram_percentage = Cell(None, unit="%", decimals=1)
         flops = Cell(None, unit="TFLOPs", decimals=1)
         flops_percentage = Cell(None, unit="%", decimals=1)
+    # No roofline model runs without the architecture's peaks.
+    if not arch_spec.has_peaks:
+        bound_analysis = BOUND_ANALYSIS_NONE
     device_id = Cell(get_int(row, "DEVICE ID"))
 
     output = {
@@ -3733,9 +3745,11 @@ def generate_perf_report(
     # Create ArchitectureSpec early to pass through analysis functions
     if csv_format == CsvFormat.V2_1:
         # For v2.1, use the selected/detected architecture and CSV worker count.
-        # Only a user-specified architecture is passed on: from_df tolerates an
-        # unknown DEVICE ARCH but not an unknown --arch.
-        arch_spec = ArchitectureSpec.from_df(df, user_arch)
+        # from_df tolerates an unknown DEVICE ARCH but not an unknown --arch, so
+        # it is told which this is rather than reading the column again.
+        arch_spec = ArchitectureSpec.from_df(
+            df, arch, arch_from_csv=user_arch is None
+        )
     else:
         # For v1 and v2, use the arch parameter (either default or user-specified)
         arch_spec = ArchitectureSpec.from_name(arch)

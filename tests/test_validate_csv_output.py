@@ -2938,7 +2938,7 @@ def test_csv_unit_headers_are_the_documented_contract():
 def _unregistered_arch_csv(arch="quasar", attributes=""):
     rows = [
         _subdevice_row("MatmulDeviceOperation", "", "96", "64", 1000, ATTRIBUTES=attributes, **{"DEVICE ARCH": arch}),
-        _subdevice_row("OptimizedConvNew", "", "96", "32", 2000, ATTRIBUTES="window_hw=3;3;", **{"DEVICE ARCH": arch}),
+        _subdevice_row("OptimizedConvNew", "", "96", "32", 2000, ATTRIBUTES="window_hw=(3;3); stride_hw=(1;1)", **{"DEVICE ARCH": arch}),
     ]
     return _rows_to_csv(rows)
 
@@ -2958,12 +2958,97 @@ def test_unregistered_device_arch_warns_and_blanks_peak_figures(mocker):
     matmul = rows[0]
     assert matmul["DRAM [GB/s]"] != ""
     assert matmul["FLOPs [TFLOPs]"] != ""
+    conv = rows[1]
+    assert conv["FLOPs [TFLOPs]"] != ""
 
 
-def test_unregistered_device_arch_is_case_insensitive_in_name(mocker):
+def test_unregistered_device_arch_is_named_consistently(mocker):
     _, _, stdout = _run_report(mocker, _unregistered_arch_csv(arch="Quasar"))
 
+    assert "Warning: no spec for architecture 'quasar' named in DEVICE ARCH" in stdout
     assert "Architecture: quasar" in stdout
+
+
+@pytest.mark.parametrize("arch", ["P150", " Blackhole ", "wormhole_b0", "BLACKHOLE_P100A"])
+def test_registered_device_arch_aliases_keep_their_spec(mocker, arch):
+    # An alias or spelling that stopped resolving would cost a real trace its
+    # FLOPs %, DRAM % and Bound behind nothing but a yellow warning.
+    _, rows, stdout = _run_report(mocker, _unregistered_arch_csv(arch=arch))
+
+    assert "no spec for architecture" not in stdout
+    assert rows[0]["Bound Analysis"] == "full"
+    assert rows[0]["FLOPs [%]"] != ""
+
+
+def test_unregistered_device_arch_without_core_budgets_end_to_end(mocker):
+    rows = [_subdevice_row("MatmulDeviceOperation", "", "", "64", 1000, **{"DEVICE ARCH": "quasar"})]
+
+    _, rows, stdout = _run_report(mocker, _rows_to_csv(rows))
+
+    assert "No registered quasar grid to default to." in stdout
+    assert "Architecture: quasar, Worker cores: not reported" in stdout
+    assert rows[0]["Available Cores"] == ""
+    assert rows[0]["Cores"] == "64"
+    assert rows[0]["Bound Analysis"] == "none"
+
+
+def test_registered_device_arch_without_core_budgets_defaults_to_its_grid(mocker):
+    rows = [_subdevice_row("MatmulDeviceOperation", "", "", "64", 1000)]
+
+    _, _, stdout = _run_report(mocker, _rows_to_csv(rows))
+
+    assert "Defaulting to 110 blackhole cores." in stdout
+
+
+def test_unregistered_device_arch_with_partitioned_budgets(mocker):
+    rows = [
+        _subdevice_row("MatmulDeviceOperation", "0", "96", "64", 1000, **{"DEVICE ARCH": "quasar"}),
+        _subdevice_row("MatmulDeviceOperation", "1", "12", "8", 2000, **{"DEVICE ARCH": "quasar"}),
+    ]
+
+    _, rows, stdout = _run_report(mocker, _rows_to_csv(rows))
+
+    assert "Architecture: quasar, largest observed worker core budget: 96" in stdout
+    assert [row["Available Cores"] for row in rows] == ["96", "12"]
+
+
+def test_unregistered_device_arch_keeps_host_bound(mocker):
+    rows = [_subdevice_row("ttnn.to_torch (torch)", "", "96", "1", 1000, **{"DEVICE ARCH": "quasar"})]
+
+    _, rows, _ = _run_report(mocker, _rows_to_csv(rows))
+
+    assert rows[0]["Bound"] == "HOST"
+    assert rows[0]["Bound Analysis"] == "none"
+
+
+def test_unregistered_device_arch_renders_table_and_stacked_report(mocker):
+    mocker.patch("tt_perf_report.perf_report.plot_stacked_report")
+
+    _, _, stdout = _run_report(
+        mocker,
+        _unregistered_arch_csv(),
+        csv_output_file=None,
+        no_summary=False,
+        no_stacked_report=False,
+    )
+
+    assert "no spec for architecture 'quasar'" in stdout
+    assert "MatmulDeviceOperation" in stdout
+
+
+@pytest.mark.parametrize("arch_values,warning", [
+    (["wormhole_b0", "blackhole"], "Multiple DEVICE ARCH values found"),
+    (["", ""], "No DEVICE ARCH values found"),
+])
+def test_device_arch_warnings_print_once(mocker, arch_values, warning):
+    rows = [
+        _subdevice_row("MatmulDeviceOperation", "", "64", "64", 1000 * (i + 1), **{"DEVICE ARCH": arch})
+        for i, arch in enumerate(arch_values)
+    ]
+
+    _, _, stdout = _run_report(mocker, _rows_to_csv(rows))
+
+    assert stdout.count(warning) == 1
 
 
 def test_unregistered_device_arch_keeps_dram_sharded_core_count(mocker):
@@ -3000,6 +3085,23 @@ def test_unregistered_device_arch_without_core_budgets_has_no_grid():
     assert not spec.has_peaks
     with pytest.raises(ValueError, match="No compute peaks"):
         spec.tflops_per_core("HiFi4")
+    assert spec.peak_flops("HiFi4", 64) is None
+    assert spec.dram_percentage(100.0) is None
+
+
+def test_unregistered_spec_clears_every_peak():
+    spec = ArchitectureSpec.unregistered("quasar", 96)
+
+    assert spec.worker_cores == 96
+    for field in (
+        "dram_sharded_matmul_cores",
+        "dram_bandwidth_gb_s",
+        "tflops_hifi4",
+        "tflops_hifi3",
+        "tflops_hifi2",
+        "tflops_lofi",
+    ):
+        assert getattr(spec, field) is None, field
 
 
 def test_registered_specs_have_peaks():
