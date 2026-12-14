@@ -73,10 +73,14 @@ jobs:
         # The commit-to-PR index can lag behind the push, so retry.
         pr=""
         for attempt in 1 2 3 4 5 6; do
-          pr=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
-            --jq '[.[] | select(.merged_at != null and .base.ref == "main")] | first | .number // empty')
-          [ -n "$pr" ] && break
-          sleep 10
+          if pr=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+              --jq '[.[] | select(.merged_at != null and .base.ref == "main")] | first | .number // empty'); then
+            [ -n "$pr" ] && break
+          else
+            pr=""
+            echo "::warning::PR lookup failed (attempt ${attempt})."
+          fi
+          [ "$attempt" -lt 6 ] && sleep 10
         done
         if [ -z "$pr" ]; then
           echo "::notice::No merged PR found for ${GITHUB_SHA}. Nothing to publish."
@@ -84,7 +88,10 @@ jobs:
           exit 0
         fi
         echo "Merged PR: #${pr}"
-        if gh api "repos/${GITHUB_REPOSITORY}/issues/${pr}/labels" --jq '.[].name' | grep -qx 'release'; then
+        # Read all labels first. Piping gh into grep -q can end gh with
+        # SIGPIPE and, with pipefail, read as "no label".
+        labels=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${pr}/labels" --jq '.[].name')
+        if grep -qx 'release' <<<"$labels"; then
           echo "has_label=true" >> "$GITHUB_OUTPUT"
         else
           echo "::notice::PR #${pr} has no 'release' label. Nothing to publish."
@@ -96,7 +103,7 @@ jobs:
       run: |
         set -euo pipefail
         version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-        if ! printf '%s' "$version" | grep -Eq '^[0-9]+(\.[0-9]+)*([a-z]+[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?$'; then
+        if ! [[ $version =~ ^[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?$ ]]; then
           echo "::error::Version '${version}' in pyproject.toml is not a plain release version."
           exit 1
         fi
@@ -169,7 +176,8 @@ jobs:
         TAG: v${{ needs.release-check.outputs.version }}
       run: |
         set -euo pipefail
-        if existing=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.sha' 2>/dev/null); then
+        # Peel annotated tags to the commit they point to.
+        if existing=$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG}" --jq '.sha' 2>/dev/null); then
           if [ "$existing" = "$GITHUB_SHA" ]; then
             echo "Tag ${TAG} already points to ${GITHUB_SHA}."
           else
@@ -177,5 +185,11 @@ jobs:
           fi
           exit 0
         fi
-        gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${TAG}" -f "sha=${GITHUB_SHA}"
-        echo "Created tag ${TAG} on ${GITHUB_SHA}."
+        # The "Create v* release tags" ruleset allows tag creation only for
+        # its bypass actors. If GITHUB_TOKEN is not one, the package is
+        # already on PyPI: report it and let a maintainer create the tag.
+        if gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${TAG}" -f "sha=${GITHUB_SHA}" >/dev/null; then
+          echo "Created tag ${TAG} on ${GITHUB_SHA}."
+        else
+          echo "::warning::Could not create tag ${TAG}. The package is on PyPI. Create the tag on ${GITHUB_SHA} by hand, or add this workflow's token to the bypass list of the 'Create v* release tags' ruleset."
+        fi
