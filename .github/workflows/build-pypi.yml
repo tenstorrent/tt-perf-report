@@ -1,6 +1,25 @@
-name: Publish Python 🐍 distribution 📦 to PyPI and PyPI
+name: Publish Python 🐍 distribution 📦 to PyPI
 
-on: push
+# Release process:
+#   1. Bump `version` in pyproject.toml in a PR.
+#   2. Add the `release` label to that PR.
+#   3. Merge the PR into main.
+# The push to main then builds the package, publishes it to PyPI and creates
+# the `v<version>` tag. Publishing runs only from main, the reviewed branch:
+# the `pypi` environment allows deployments only from main. Tag pushes do not
+# publish.
+#
+# If the label is added after the merge, re-run this workflow's run for the
+# merge commit. The label is read again on each run.
+#
+# This file name is part of the PyPI trusted publisher entry. Do not rename it.
+
+on:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -30,13 +49,97 @@ jobs:
         name: python-package-distributions
         path: dist/
 
+  release-check:
+    name: Check for a release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      publish: ${{ steps.decide.outputs.publish }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: Find the merged PR and its labels
+      id: pr
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        # The commit-to-PR index can lag behind the push, so retry.
+        pr=""
+        for attempt in 1 2 3 4 5 6; do
+          pr=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+            --jq '[.[] | select(.merged_at != null and .base.ref == "main")] | first | .number // empty')
+          [ -n "$pr" ] && break
+          sleep 10
+        done
+        if [ -z "$pr" ]; then
+          echo "::notice::No merged PR found for ${GITHUB_SHA}. Nothing to publish."
+          echo "has_label=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        echo "Merged PR: #${pr}"
+        if gh api "repos/${GITHUB_REPOSITORY}/issues/${pr}/labels" --jq '.[].name' | grep -qx 'release'; then
+          echo "has_label=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice::PR #${pr} has no 'release' label. Nothing to publish."
+          echo "has_label=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Read the package version
+      id: version
+      run: |
+        set -euo pipefail
+        version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+        if ! printf '%s' "$version" | grep -Eq '^[0-9]+(\.[0-9]+)*([a-z]+[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?$'; then
+          echo "::error::Version '${version}' in pyproject.toml is not a plain release version."
+          exit 1
+        fi
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+    - name: Decide
+      id: decide
+      env:
+        HAS_LABEL: ${{ steps.pr.outputs.has_label }}
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        set -euo pipefail
+        if [ "$HAS_LABEL" != "true" ]; then
+          echo "publish=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        status=$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/tt-perf-report/${VERSION}/json")
+        case "$status" in
+          404)
+            echo "Version ${VERSION} is not on PyPI. Publishing."
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            ;;
+          200)
+            echo "::error::The PR has the 'release' label, but version ${VERSION} is already on PyPI. Bump the version in pyproject.toml."
+            exit 1
+            ;;
+          *)
+            echo "::error::PyPI returned HTTP ${status} for version ${VERSION}."
+            exit 1
+            ;;
+        esac
+
   publish-to-pypi:
     name: >-
       Publish Python 🐍 distribution 📦 to PyPI
-    if: startsWith(github.ref, 'refs/tags/')  # only publish to PyPI on tag pushes
     needs:
     - build
+    - release-check
+    if: needs.release-check.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    concurrency:
+      group: pypi-publish
+      cancel-in-progress: false
     environment:
       name: pypi
       url: https://pypi.org/p/tt-perf-report
@@ -50,3 +153,29 @@ jobs:
         path: dist/
     - name: Publish distribution 📦 to PyPI
       uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  tag-release:
+    name: Create the release tag
+    needs:
+    - release-check
+    - publish-to-pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: Create v<version> on the published commit
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: v${{ needs.release-check.outputs.version }}
+      run: |
+        set -euo pipefail
+        if existing=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.sha' 2>/dev/null); then
+          if [ "$existing" = "$GITHUB_SHA" ]; then
+            echo "Tag ${TAG} already points to ${GITHUB_SHA}."
+          else
+            echo "::warning::Tag ${TAG} already exists on ${existing}, not on the published commit ${GITHUB_SHA}. Left as is."
+          fi
+          exit 0
+        fi
+        gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${TAG}" -f "sha=${GITHUB_SHA}"
+        echo "Created tag ${TAG} on ${GITHUB_SHA}."
