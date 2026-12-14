@@ -195,3 +195,13 @@ Export the table of ops and columns as a CSV file:
 ```bash
 tt-perf-report trace.csv --csv my_report.csv
 ```
+
+## Releasing
+
+Releases are published to PyPI by `.github/workflows/build-pypi.yml`:
+
+1. In a pull request, bump `version` in `pyproject.toml` to a plain `X.Y.Z` version.
+2. Add the `release` label to the pull request.
+3. Merge it into `main`.
+
+The push to `main` publishes the version to PyPI and creates the `vX.Y.Z` tag. Publishing runs only from `main`. If the version is already on PyPI, the run fails. If you add the label after the merge, re-run the workflow run for the merge commit.
