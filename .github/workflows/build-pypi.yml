@@ -72,16 +72,24 @@ jobs:
         set -euo pipefail
         # The commit-to-PR index can lag behind the push, so retry.
         pr=""
+        failed=0
         for attempt in 1 2 3 4 5 6; do
           if pr=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
               --jq '[.[] | select(.merged_at != null and .base.ref == "main")] | first | .number // empty'); then
+            failed=0
             [ -n "$pr" ] && break
           else
             pr=""
+            failed=1
             echo "::warning::PR lookup failed (attempt ${attempt})."
           fi
           [ "$attempt" -lt 6 ] && sleep 10
         done
+        # Do not skip a release because the API was down.
+        if [ -z "$pr" ] && [ "$failed" = 1 ]; then
+          echo "::error::PR lookup failed on the last attempt. Re-run this workflow."
+          exit 1
+        fi
         if [ -z "$pr" ]; then
           echo "::notice::No merged PR found for ${GITHUB_SHA}. Nothing to publish."
           echo "has_label=false" >> "$GITHUB_OUTPUT"
