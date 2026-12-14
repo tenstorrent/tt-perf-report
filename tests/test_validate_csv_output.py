@@ -2930,3 +2930,78 @@ def test_csv_unit_headers_are_the_documented_contract():
         "Flops_std": "Std FLOPs [%]",
         "Flops_weighted_mean": "Weighted Mean FLOPs [%]",
     }
+
+
+# An architecture tt-metal names in DEVICE ARCH before tt-perf-report has a spec
+# for it (issue #84). The report must still run, and leave blank every figure
+# that needs the architecture's peaks rather than borrow another's.
+def _unregistered_arch_csv(arch="quasar", attributes=""):
+    rows = [
+        _subdevice_row("MatmulDeviceOperation", "", "96", "64", 1000, ATTRIBUTES=attributes, **{"DEVICE ARCH": arch}),
+        _subdevice_row("OptimizedConvNew", "", "96", "32", 2000, ATTRIBUTES="window_hw=3;3;", **{"DEVICE ARCH": arch}),
+    ]
+    return _rows_to_csv(rows)
+
+
+def test_unregistered_device_arch_warns_and_blanks_peak_figures(mocker):
+    _, rows, stdout = _run_report(mocker, _unregistered_arch_csv())
+
+    assert "Warning: no spec for architecture 'quasar' named in DEVICE ARCH" in stdout
+    assert "Architecture: quasar, Worker cores: 96" in stdout
+    for row in rows:
+        assert row["FLOPs [%]"] == ""
+        assert row["DRAM [%]"] == ""
+        assert row["Bound"] == ""
+        assert row["Bound Analysis"] == "none"
+        assert row["Available Cores"] == "96"
+    # Figures that need no peaks are still reported.
+    matmul = rows[0]
+    assert matmul["DRAM [GB/s]"] != ""
+    assert matmul["FLOPs [TFLOPs]"] != ""
+
+
+def test_unregistered_device_arch_is_case_insensitive_in_name(mocker):
+    _, _, stdout = _run_report(mocker, _unregistered_arch_csv(arch="Quasar"))
+
+    assert "Architecture: quasar" in stdout
+
+
+def test_unregistered_device_arch_keeps_dram_sharded_core_count(mocker):
+    # The DRAM-interface worker count is part of the spec; without one, the
+    # profiler's CORE COUNT stands.
+    _, rows, _ = _run_report(
+        mocker,
+        _unregistered_arch_csv(attributes="MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig"),
+    )
+
+    assert rows[0]["Cores"] == "64"
+
+
+def test_arch_override_reports_unregistered_device_arch_against_known_spec(mocker):
+    _, rows, stdout = _run_report(mocker, _unregistered_arch_csv(), arch="blackhole")
+
+    assert "no spec for architecture" not in stdout
+    assert rows[0]["FLOPs [%]"] != ""
+    assert rows[0]["Bound Analysis"] == "full"
+
+
+def test_unknown_arch_override_is_still_an_error(mocker):
+    with pytest.raises(ValueError, match="Unknown architecture: quasar"):
+        _run_report(mocker, _unregistered_arch_csv(arch="blackhole"), arch="quasar")
+
+
+def test_unregistered_device_arch_without_core_budgets_has_no_grid():
+    df = pd.DataFrame({"DEVICE ARCH": ["quasar"], "AVAILABLE WORKER CORE COUNT": [0]})
+
+    spec = ArchitectureSpec.from_df(df)
+
+    assert spec.name == "quasar"
+    assert spec.worker_cores is None
+    assert not spec.has_peaks
+    with pytest.raises(ValueError, match="No compute peaks"):
+        spec.tflops_per_core("HiFi4")
+
+
+def test_registered_specs_have_peaks():
+    for name in ("wormhole", "blackhole", "blackhole_p100", "bh20", "n1"):
+        assert ArchitectureSpec.from_name(name).has_peaks

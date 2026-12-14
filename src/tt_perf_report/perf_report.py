@@ -195,22 +195,40 @@ class WorkerCoreBudgets(NamedTuple):
     any operation in this file said it was given".
     """
 
-    worker_cores: int
+    worker_cores: Optional[int]
     observed_budgets: Tuple[int, ...] = ()
+
+
+# Names a CSV or --arch may use for a registered architecture.
+ARCHITECTURE_ALIASES = {
+    "wormhole_b0": "wormhole",
+    "p100": "blackhole_p100",
+    "p100a": "blackhole_p100",
+    "blackhole_p100a": "blackhole_p100",
+    "p150": "blackhole",
+    "p150a": "blackhole",
+    "p150b": "blackhole",
+    "p150c": "blackhole",
+    "blackhole_p150": "blackhole",
+}
 
 
 @dataclass(frozen=True)
 class ArchitectureSpec:
     """Immutable specification for a hardware architecture."""
 
+    # Every figure below is None on a spec for an architecture with no registered
+    # peaks (see unregistered): the report then leaves blank what needs them
+    # rather than borrowing another architecture's. worker_cores is None there
+    # too when the CSV reported no budget.
     name: str
-    worker_cores: int
-    dram_sharded_matmul_cores: int
-    dram_bandwidth_gb_s: float
-    tflops_hifi4: float
-    tflops_hifi3: float
-    tflops_hifi2: float
-    tflops_lofi: float
+    worker_cores: Optional[int]
+    dram_sharded_matmul_cores: Optional[int]
+    dram_bandwidth_gb_s: Optional[float]
+    tflops_hifi4: Optional[float]
+    tflops_hifi3: Optional[float]
+    tflops_hifi2: Optional[float]
+    tflops_lofi: Optional[float]
 
     # The distinct worker core budgets the CSV reported, largest first, or empty
     # when worker_cores came from this registry rather than from a file. More
@@ -228,6 +246,44 @@ class ArchitectureSpec:
         cls._SPECS[spec.name] = spec
         return spec
 
+    @staticmethod
+    def normalize_name(arch_name: Optional[str]) -> str:
+        """The registry key arch_name refers to, whether or not it is registered."""
+        normalized = arch_name.strip().lower() if arch_name else "wormhole"
+        return ARCHITECTURE_ALIASES.get(normalized, normalized)
+
+    @classmethod
+    def is_registered(cls, arch_name: Optional[str]) -> bool:
+        return cls.normalize_name(arch_name) in cls._SPECS
+
+    @classmethod
+    def unregistered(
+        cls,
+        arch_name: str,
+        worker_cores: Optional[int] = None,
+        observed_budgets: Tuple[int, ...] = (),
+    ) -> "ArchitectureSpec":
+        """
+        A spec for an architecture the registry has no peaks for, such as one a
+        newer profiler names in DEVICE ARCH. It carries only what the CSV said.
+        """
+        return cls(
+            name=cls.normalize_name(arch_name),
+            worker_cores=worker_cores,
+            dram_sharded_matmul_cores=None,
+            dram_bandwidth_gb_s=None,
+            tflops_hifi4=None,
+            tflops_hifi3=None,
+            tflops_hifi2=None,
+            tflops_lofi=None,
+            observed_budgets=observed_budgets,
+        )
+
+    @property
+    def has_peaks(self) -> bool:
+        """Whether this spec has the peaks FLOPs %, DRAM % and Bound need."""
+        return self.dram_bandwidth_gb_s is not None
+
     @classmethod
     def from_name(
         cls,
@@ -241,19 +297,7 @@ class ArchitectureSpec:
         observed_budgets records the budgets a CSV reported, for callers that need
         to say whether worker_cores came from a file or from this registry.
         """
-        # Normalize name
-        normalized = arch_name.lower() if arch_name else "wormhole"
-        normalized = {
-            "wormhole_b0": "wormhole",
-            "p100": "blackhole_p100",
-            "p100a": "blackhole_p100",
-            "blackhole_p100a": "blackhole_p100",
-            "p150": "blackhole",
-            "p150a": "blackhole",
-            "p150b": "blackhole",
-            "p150c": "blackhole",
-            "blackhole_p150": "blackhole",
-        }.get(normalized, normalized)
+        normalized = cls.normalize_name(arch_name)
 
         if normalized not in cls._SPECS:
             raise ValueError(f"Unknown architecture: {arch_name}")
@@ -344,7 +388,18 @@ class ArchitectureSpec:
         csv_format = detect_csv_format(df)
         if arch_name is None:
             arch_name = cls._get_arch_name_from_df(df)
-        default_worker_cores = cls.from_name(arch_name).worker_cores
+        # An architecture with no registered spec has no grid to fall back on.
+        if cls.is_registered(arch_name):
+            arch_spec = cls.from_name(arch_name)
+            default_worker_cores = arch_spec.worker_cores
+            fallback_message = (
+                f"Defaulting to {default_worker_cores} {arch_spec.name} cores."
+            )
+        else:
+            default_worker_cores = None
+            fallback_message = (
+                f"No registered {cls.normalize_name(arch_name)} grid to default to."
+            )
 
         if (
             csv_format != CsvFormat.V2_1
@@ -352,8 +407,7 @@ class ArchitectureSpec:
         ):
             print(
                 colored(
-                    "AVAILABLE WORKER CORE COUNT column not found. "
-                    f"Defaulting to {default_worker_cores} {cls.from_name(arch_name).name} cores.",
+                    f"AVAILABLE WORKER CORE COUNT column not found. {fallback_message}",
                     "yellow",
                 )
             )
@@ -400,8 +454,7 @@ class ArchitectureSpec:
         if not core_counts:
             print(
                 colored(
-                    "No usable AVAILABLE WORKER CORE COUNT values found. "
-                    f"Defaulting to {default_worker_cores} {cls.from_name(arch_name).name} cores.",
+                    f"No usable AVAILABLE WORKER CORE COUNT values found. {fallback_message}",
                     "yellow",
                 )
             )
@@ -435,19 +488,30 @@ class ArchitectureSpec:
 
         Args:
             df: DataFrame containing the CSV data
-            arch_name: Optional architecture/SKU override
+            arch_name: Optional architecture/SKU override. An unknown override is
+                an error; an unknown DEVICE ARCH is a warning, and gives a spec
+                without peaks (see unregistered).
 
         Returns:
             ArchitectureSpec instance with appropriate configuration
         """
-        # Detect CSV format
-        csv_format = detect_csv_format(df)
-
-        # Get architecture name from CSV
+        from_csv = arch_name is None
         arch_name = arch_name or cls._get_arch_name_from_df(df)
 
-        # Get worker core count from CSV
         budgets = cls._get_worker_core_count_from_df(df, arch_name)
+
+        if from_csv and not cls.is_registered(arch_name):
+            print(
+                colored(
+                    f"Warning: no spec for architecture '{arch_name}' named in DEVICE ARCH. "
+                    "FLOPs %, DRAM % and Bound are left blank; pass --arch to report "
+                    "against a known architecture.",
+                    "yellow",
+                )
+            )
+            return cls.unregistered(
+                arch_name, budgets.worker_cores, budgets.observed_budgets
+            )
 
         return cls.from_name(arch_name, budgets.worker_cores, budgets.observed_budgets)
 
@@ -461,6 +525,8 @@ class ArchitectureSpec:
         }
         if math_fidelity not in fidelity_map:
             raise ValueError(f"Unknown math fidelity: {math_fidelity}")
+        if not self.has_peaks:
+            raise ValueError(f"No compute peaks for architecture: {self.name}")
         return fidelity_map[math_fidelity]
 
 
@@ -1333,12 +1399,13 @@ def analyze_matmul(
     # The profiler's CORE COUNT describes the enclosing worker grid for this
     # program config. The compute kernel runs on one DRAM-interface worker per
     # active port/channel instead: 12 on Wormhole, 8 on P150, and 7 on P100.
-    if is_dram_sharded:
+    # Without a spec there is no DRAM-interface worker count, so CORE COUNT stands.
+    if is_dram_sharded and arch_spec.has_peaks:
         core_count = arch_spec.dram_sharded_matmul_cores
 
     peak_flops_value = (
         arch_spec.tflops_per_core(math_fidelity) * 1e12 * core_count
-        if core_count is not None
+        if core_count is not None and arch_spec.has_peaks
         else None
     )
 
@@ -1487,7 +1554,7 @@ def analyze_matmul(
 
     dram_percentage = (
         (dram_speed_gb_s / arch_spec.dram_bandwidth_gb_s) * 100
-        if dram_speed_gb_s is not None
+        if dram_speed_gb_s is not None and arch_spec.has_peaks
         else None
     )
     flops_percentage = (
@@ -1599,7 +1666,7 @@ def analyze_conv(row, csv_format=CsvFormat.V2, arch_spec: ArchitectureSpec = Non
 
     peak_flops_value = (
         arch_spec.tflops_per_core(math_fidelity) * 1e12 * core_count
-        if core_count is not None
+        if core_count is not None and arch_spec.has_peaks
         else None
     )
 
@@ -1809,7 +1876,10 @@ def analyze_op(
     bound_analysis = BOUND_ANALYSIS_NONE
 
     if "Matmul" in op_code.raw_value:
-        bound_analysis = BOUND_ANALYSIS_FULL
+        # No roofline model runs without the architecture's peaks.
+        bound_analysis = (
+            BOUND_ANALYSIS_FULL if arch_spec.has_peaks else BOUND_ANALYSIS_NONE
+        )
         matmul = analyze_matmul(row, csv_format, arch_spec, active_experts)
         is_dram_sharded = matmul.is_dram_sharded
         is_sparse_matmul = matmul.is_sparse_matmul
@@ -1841,7 +1911,9 @@ def analyze_op(
             else None
         )
     elif any(x in op_code.raw_value for x in ["OptimizedConvNew", "Conv2d"]):
-        bound_analysis = BOUND_ANALYSIS_FLOPS_ONLY
+        bound_analysis = (
+            BOUND_ANALYSIS_FLOPS_ONLY if arch_spec.has_peaks else BOUND_ANALYSIS_NONE
+        )
         (
             flops,
             flops_percentage,
@@ -3645,6 +3717,7 @@ def generate_perf_report(
             )
         )
         csv_arch = ArchitectureSpec._get_arch_name_from_df(df)
+        user_arch = arch
 
         if arch is None:
             arch = csv_arch
@@ -3660,7 +3733,9 @@ def generate_perf_report(
     # Create ArchitectureSpec early to pass through analysis functions
     if csv_format == CsvFormat.V2_1:
         # For v2.1, use the selected/detected architecture and CSV worker count.
-        arch_spec = ArchitectureSpec.from_df(df, arch)
+        # Only a user-specified architecture is passed on: from_df tolerates an
+        # unknown DEVICE ARCH but not an unknown --arch.
+        arch_spec = ArchitectureSpec.from_df(df, user_arch)
     else:
         # For v1 and v2, use the arch parameter (either default or user-specified)
         arch_spec = ArchitectureSpec.from_name(arch)
@@ -3672,7 +3747,9 @@ def generate_perf_report(
     # reported, so say which of the two it is.
     # The budgets themselves are listed by _get_worker_core_count_from_df, so
     # naming the largest is enough here.
-    if len(arch_spec.observed_budgets) > 1:
+    if arch_spec.worker_cores is None:
+        cores_description = "Worker cores: not reported"
+    elif len(arch_spec.observed_budgets) > 1:
         cores_description = (
             f"largest observed worker core budget: {arch_spec.worker_cores}"
         )

@@ -81,7 +81,7 @@ This is particularly useful for:
 - `--csv FILENAME`: Output the table to CSV format for further analysis or inclusion into automated reporting pipelines. Values are written unrounded, without the units the terminal table puts in each cell, so columns with a unit carry it in the header instead: **Total [%]**, **Device Time [μs]**, **Op-to-Op Gap [μs]**, **DRAM [GB/s]**, **DRAM [%]**, **FLOPs [TFLOPs]**, **FLOPs [%]** and **Overlap [μs]**, following the stacked report CSV. A blank cell means no value. Rounding a CSV value to the table's precision gives the printed figure.
 - `--no-advice`: Show only performance table, skip optimization advice
 - `--active-experts K`: Use K active experts per input batch group for `ttnn.sparse_matmul` rows whose CSV attributes do not include numeric `nnz`
-- `--arch ARCH`: Override architecture/SKU detection. Use `p100` for Blackhole P100 traces because profiler CSVs identify the chip family but not the card SKU.
+- `--arch ARCH`: Override architecture/SKU detection. Use `p100` for Blackhole P100 traces because profiler CSVs identify the chip family but not the card SKU. When `DEVICE ARCH` names an architecture with no spec here, the report still runs with a warning, and leaves **FLOPs %**, **DRAM %** and **Bound** blank rather than judge the op against another architecture's peaks.
 
 > **Upgrading from 1.5.x:** `--csv` gains one column, **Device Row IDs**, after **Overlap [μs]** and before **Advice**. Every other column keeps its name and relative order, so a reader that looks columns up by name is unaffected; one that reads columns by position must account for it.
 
@@ -143,7 +143,7 @@ Added to the per-op `--csv` output; the terminal table is unchanged. The stacked
 - **Bound Analysis**: Which roofline model produced **DRAM %**, **FLOPs %** and **Bound**:
   - `full`: DRAM and FLOPs (matmuls). Either figure can still be blank when the trace lacks the inputs the model needs
   - `flops_only`: FLOPs only (convolutions), so **DRAM %** is always blank and **Bound** is never set
-  - `none`: Not analysed; **DRAM %** and **FLOPs %** are blank whatever the op's real behaviour, and so is **Bound**, except `HOST` for host (`(torch)`) ops
+  - `none`: Not analysed; **DRAM %** and **FLOPs %** are blank whatever the op's real behaviour, and so is **Bound**, except `HOST` for host (`(torch)`) ops. Every op is `none` when the CSV's architecture has no spec
 
 ### Additional Fields
 
