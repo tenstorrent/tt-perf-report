@@ -2544,6 +2544,10 @@ def print_matmul_advice(rows, headers, col_widths):
             if advice:
                 for item in advice:
                     print(colored(f"- {item}", color))
+            elif op_data["Bound Analysis"].raw_value == BOUND_ANALYSIS_NONE:
+                # No roofline (e.g. an architecture with no spec), so no advice
+                # is a lack of analysis, not a clean bill of health.
+                print(colored("- No verdict: this op has no roofline (Bound Analysis: none)", color))
             else:
                 print(colored("✅ Optimized", color))
             print()  # Add a blank line between matmuls

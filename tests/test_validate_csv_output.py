@@ -3074,6 +3074,10 @@ def test_unregistered_device_arch_renders_table_and_stacked_report(mocker):
     # Blank peak figures must print as blanks, not as Python's spelling of them.
     assert "nan" not in stdout.lower()
     assert "None" not in stdout
+    # A matmul with no roofline gets no advice, and must not read as optimised.
+    assert "Matmul Optimization" in stdout
+    assert "✅ Optimized" not in stdout
+    assert "No verdict: this op has no roofline" in stdout
 
     # The stacked report has no FLOPs % to aggregate, but still sums device time.
     assert stacked_rows
