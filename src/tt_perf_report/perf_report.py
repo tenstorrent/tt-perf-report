@@ -2217,11 +2217,15 @@ def calculate_overall_dram_roofline(rows, busy_us=None):
         if op_data.get("DRAM Bytes", Cell(None)).raw_value is not None
         and pd.notna(op_data.get("DRAM Bytes", Cell(None)).raw_value)
     )
-    weighted_dram_percentage = sum(
-        op_data["DRAM %"].raw_value * op_data["Device Time"].raw_value
+    dram_percentage_rows = [
+        op_data
         for op_data in timed_rows
         if op_data["DRAM %"].raw_value is not None
         and pd.notna(op_data["DRAM %"].raw_value)
+    ]
+    weighted_dram_percentage = sum(
+        op_data["DRAM %"].raw_value * op_data["Device Time"].raw_value
+        for op_data in dram_percentage_rows
     )
 
     if total_dram_bytes == 0:
@@ -2233,7 +2237,11 @@ def calculate_overall_dram_roofline(rows, busy_us=None):
     # GB/s cell's share of peak. Overlapped ops share one memory system, so
     # this can exceed 100% where their concurrent demand does.
     overall_dram_speed = (total_dram_bytes / (total_busy_time_us * 1e-6)) / 1e9
-    overall_dram_percentage = weighted_dram_percentage / total_busy_time_us
+    # Without a peak bandwidth (an architecture with no spec) no op has a
+    # DRAM %, so the percentage is unknown rather than 0%; GB/s still stands.
+    overall_dram_percentage = (
+        weighted_dram_percentage / total_busy_time_us if dram_percentage_rows else None
+    )
     return overall_dram_speed, overall_dram_percentage
 
 
@@ -4178,6 +4186,13 @@ def generate_perf_report(
             print(
                 colored(
                     f"Overall DRAM roofline (modeled ops): {overall_dram_percentage:.1f}% ({overall_dram_speed:.0f} GB/s)",
+                    "cyan",
+                )
+            )
+        elif overall_dram_speed is not None:
+            print(
+                colored(
+                    f"Overall DRAM bandwidth (modeled ops): {overall_dram_speed:.0f} GB/s",
                     "cyan",
                 )
             )

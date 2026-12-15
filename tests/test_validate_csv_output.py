@@ -1053,6 +1053,24 @@ def test_overall_dram_roofline_divides_bytes_by_busy_time_when_ops_overlap():
     assert dram_percentage == pytest.approx(50.0)
 
 
+def test_overall_dram_roofline_without_peaks_has_no_percentage():
+    # An architecture with no spec has modeled bytes but no peak bandwidth:
+    # the percentage is unknown, not 0%.
+    rows = [
+        {
+            "OP Code": Cell("MatmulDeviceOperation"),
+            "Device Time": Cell(10.0),
+            "DRAM %": Cell(None),
+            "DRAM Bytes": Cell(1_000_000),
+        },
+    ]
+
+    dram_speed, dram_percentage = calculate_overall_dram_roofline(rows)
+
+    assert dram_speed == pytest.approx(100.0)
+    assert dram_percentage is None
+
+
 @pytest.mark.parametrize("first,second,expected_overlap", [
     # A device whose own op ran shorter than the average and did not overlap
     # must not read as overlapped once averaging replaces its duration.
@@ -2964,6 +2982,9 @@ def test_unregistered_device_arch_warns_and_blanks_peak_figures(mocker):
     assert matmul["FLOPs [TFLOPs]"] != ""
     conv = rows[1]
     assert conv["FLOPs [TFLOPs]"] != ""
+    # The footer gives the bandwidth, with no percentage of a peak it lacks.
+    assert "Overall DRAM bandwidth (modeled ops):" in stdout
+    assert "Overall DRAM roofline" not in stdout
 
 
 def test_unregistered_device_arch_is_named_consistently(mocker):
