@@ -397,7 +397,8 @@ class ArchitectureSpec:
         full worker grid when every operation in a capture is confined to a
         subdevice. Ops confined to a subdevice report a smaller budget and are
         measured against their own value, not this one.
-        Defaults to the selected architecture's worker-core count if unavailable.
+        Defaults to the selected architecture's worker-core count if unavailable,
+        or to None when the architecture has no registered spec.
 
         Returns a WorkerCoreBudgets, so that a caller naming the number can say
         whether it came from the file or from the architecture registry.

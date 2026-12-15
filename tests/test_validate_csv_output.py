@@ -2933,9 +2933,13 @@ def test_csv_unit_headers_are_the_documented_contract():
 
 
 # An architecture tt-metal names in DEVICE ARCH before tt-perf-report has a spec
-# for it (issue #84). The report must still run, and leave blank every figure
-# that needs the architecture's peaks rather than borrow another's.
-def _unregistered_arch_csv(arch="quasar", attributes=""):
+# for it, such as Quasar (issue #84). The report must still run, and leave blank
+# every figure that needs the architecture's peaks rather than borrow another's.
+# A made-up name stands in for it, so these tests outlive the Quasar spec.
+UNREGISTERED_ARCH = "futurearch"
+
+
+def _unregistered_arch_csv(arch=UNREGISTERED_ARCH, attributes=""):
     rows = [
         _subdevice_row("MatmulDeviceOperation", "", "96", "64", 1000, ATTRIBUTES=attributes, **{"DEVICE ARCH": arch}),
         _subdevice_row("OptimizedConvNew", "", "96", "32", 2000, ATTRIBUTES="window_hw=(3;3); stride_hw=(1;1)", **{"DEVICE ARCH": arch}),
@@ -2946,8 +2950,8 @@ def _unregistered_arch_csv(arch="quasar", attributes=""):
 def test_unregistered_device_arch_warns_and_blanks_peak_figures(mocker):
     _, rows, stdout = _run_report(mocker, _unregistered_arch_csv())
 
-    assert "Warning: no spec for architecture 'quasar' named in DEVICE ARCH" in stdout
-    assert "Architecture: quasar, Worker cores: 96" in stdout
+    assert f"Warning: no spec for architecture '{UNREGISTERED_ARCH}' named in DEVICE ARCH" in stdout
+    assert f"Architecture: {UNREGISTERED_ARCH}, Worker cores: 96" in stdout
     for row in rows:
         assert row["FLOPs [%]"] == ""
         assert row["DRAM [%]"] == ""
@@ -2963,10 +2967,10 @@ def test_unregistered_device_arch_warns_and_blanks_peak_figures(mocker):
 
 
 def test_unregistered_device_arch_is_named_consistently(mocker):
-    _, _, stdout = _run_report(mocker, _unregistered_arch_csv(arch="Quasar"))
+    _, _, stdout = _run_report(mocker, _unregistered_arch_csv(arch="FutureArch"))
 
-    assert "Warning: no spec for architecture 'quasar' named in DEVICE ARCH" in stdout
-    assert "Architecture: quasar" in stdout
+    assert f"Warning: no spec for architecture '{UNREGISTERED_ARCH}' named in DEVICE ARCH" in stdout
+    assert f"Architecture: {UNREGISTERED_ARCH}" in stdout
 
 
 @pytest.mark.parametrize("arch", ["P150", " Blackhole ", "wormhole_b0", "BLACKHOLE_P100A"])
@@ -2981,12 +2985,12 @@ def test_registered_device_arch_aliases_keep_their_spec(mocker, arch):
 
 
 def test_unregistered_device_arch_without_core_budgets_end_to_end(mocker):
-    rows = [_subdevice_row("MatmulDeviceOperation", "", "", "64", 1000, **{"DEVICE ARCH": "quasar"})]
+    rows = [_subdevice_row("MatmulDeviceOperation", "", "", "64", 1000, **{"DEVICE ARCH": UNREGISTERED_ARCH})]
 
     _, rows, stdout = _run_report(mocker, _rows_to_csv(rows))
 
-    assert "No registered quasar grid to default to." in stdout
-    assert "Architecture: quasar, Worker cores: not reported" in stdout
+    assert f"No registered {UNREGISTERED_ARCH} grid to default to." in stdout
+    assert f"Architecture: {UNREGISTERED_ARCH}, Worker cores: not reported" in stdout
     assert rows[0]["Available Cores"] == ""
     assert rows[0]["Cores"] == "64"
     assert rows[0]["Bound Analysis"] == "none"
@@ -3002,18 +3006,18 @@ def test_registered_device_arch_without_core_budgets_defaults_to_its_grid(mocker
 
 def test_unregistered_device_arch_with_partitioned_budgets(mocker):
     rows = [
-        _subdevice_row("MatmulDeviceOperation", "0", "96", "64", 1000, **{"DEVICE ARCH": "quasar"}),
-        _subdevice_row("MatmulDeviceOperation", "1", "12", "8", 2000, **{"DEVICE ARCH": "quasar"}),
+        _subdevice_row("MatmulDeviceOperation", "0", "96", "64", 1000, **{"DEVICE ARCH": UNREGISTERED_ARCH}),
+        _subdevice_row("MatmulDeviceOperation", "1", "12", "8", 2000, **{"DEVICE ARCH": UNREGISTERED_ARCH}),
     ]
 
     _, rows, stdout = _run_report(mocker, _rows_to_csv(rows))
 
-    assert "Architecture: quasar, largest observed worker core budget: 96" in stdout
+    assert f"Architecture: {UNREGISTERED_ARCH}, largest observed worker core budget: 96" in stdout
     assert [row["Available Cores"] for row in rows] == ["96", "12"]
 
 
 def test_unregistered_device_arch_keeps_host_bound(mocker):
-    rows = [_subdevice_row("ttnn.to_torch (torch)", "", "96", "1", 1000, **{"DEVICE ARCH": "quasar"})]
+    rows = [_subdevice_row("ttnn.to_torch (torch)", "", "96", "1", 1000, **{"DEVICE ARCH": UNREGISTERED_ARCH})]
 
     _, rows, _ = _run_report(mocker, _rows_to_csv(rows))
 
@@ -3023,17 +3027,45 @@ def test_unregistered_device_arch_keeps_host_bound(mocker):
 
 def test_unregistered_device_arch_renders_table_and_stacked_report(mocker):
     mocker.patch("tt_perf_report.perf_report.plot_stacked_report")
+    with tempfile.NamedTemporaryFile(suffix="", delete=False) as handle:
+        stacked_base = handle.name
 
-    _, _, stdout = _run_report(
-        mocker,
-        _unregistered_arch_csv(),
-        csv_output_file=None,
-        no_summary=False,
-        no_stacked_report=False,
-    )
+    try:
+        _, _, stdout = _run_report(
+            mocker,
+            _unregistered_arch_csv(),
+            csv_output_file=None,
+            no_summary=False,
+            no_stacked_report=False,
+            stacked_csv=stacked_base,
+        )
+        with open(f"{stacked_base}.csv", "r") as f:
+            stacked_rows = list(csv.DictReader(f))
+    finally:
+        for path in (stacked_base, f"{stacked_base}.csv"):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
-    assert "no spec for architecture 'quasar'" in stdout
+    assert f"no spec for architecture '{UNREGISTERED_ARCH}'" in stdout
     assert "MatmulDeviceOperation" in stdout
+    # Blank peak figures must print as blanks, not as Python's spelling of them.
+    assert "nan" not in stdout.lower()
+    assert "None" not in stdout
+
+    # The stacked report has no FLOPs % to aggregate, but still sums device time.
+    assert stacked_rows
+    for row in stacked_rows:
+        for column in (
+            "Min FLOPs [%]",
+            "Max FLOPs [%]",
+            "Mean FLOPs [%]",
+            "Std FLOPs [%]",
+            "Weighted Mean FLOPs [%]",
+        ):
+            assert row[column] == "", (row["Op Code"], column, row[column])
+        assert float(row["Device Time Sum [μs]"]) > 0
 
 
 @pytest.mark.parametrize("arch_values,warning", [
@@ -3071,16 +3103,16 @@ def test_arch_override_reports_unregistered_device_arch_against_known_spec(mocke
 
 
 def test_unknown_arch_override_is_still_an_error(mocker):
-    with pytest.raises(ValueError, match="Unknown architecture: quasar"):
-        _run_report(mocker, _unregistered_arch_csv(arch="blackhole"), arch="quasar")
+    with pytest.raises(ValueError, match=f"Unknown architecture: {UNREGISTERED_ARCH}"):
+        _run_report(mocker, _unregistered_arch_csv(arch="blackhole"), arch=UNREGISTERED_ARCH)
 
 
 def test_unregistered_device_arch_without_core_budgets_has_no_grid():
-    df = pd.DataFrame({"DEVICE ARCH": ["quasar"], "AVAILABLE WORKER CORE COUNT": [0]})
+    df = pd.DataFrame({"DEVICE ARCH": [UNREGISTERED_ARCH], "AVAILABLE WORKER CORE COUNT": [0]})
 
     spec = ArchitectureSpec.from_df(df)
 
-    assert spec.name == "quasar"
+    assert spec.name == UNREGISTERED_ARCH
     assert spec.worker_cores is None
     assert not spec.has_peaks
     with pytest.raises(ValueError, match="No compute peaks"):
@@ -3089,8 +3121,30 @@ def test_unregistered_device_arch_without_core_budgets_has_no_grid():
     assert spec.dram_percentage(100.0) is None
 
 
+def test_from_df_names_where_the_architecture_came_from(capsys):
+    df = pd.DataFrame(
+        {"DEVICE ARCH": [UNREGISTERED_ARCH], "AVAILABLE WORKER CORE COUNT": [96]}
+    )
+
+    # An explicit name defaults to coming from --arch, where an unknown one is a typo.
+    with pytest.raises(ValueError, match=f"Unknown architecture: {UNREGISTERED_ARCH}"):
+        ArchitectureSpec.from_df(df, UNREGISTERED_ARCH)
+
+    # The same name read from DEVICE ARCH by the caller warns instead.
+    spec = ArchitectureSpec.from_df(df, UNREGISTERED_ARCH, arch_from_csv=True)
+    assert not spec.has_peaks
+    assert spec.worker_cores == 96
+    assert "no spec for architecture" in capsys.readouterr().out
+
+    # A registered name keeps its spec, whichever way it came.
+    spec = ArchitectureSpec.from_df(df, "blackhole", arch_from_csv=False)
+    assert spec.has_peaks
+    assert spec.worker_cores == 96
+    assert "no spec for architecture" not in capsys.readouterr().out
+
+
 def test_unregistered_spec_clears_every_peak():
-    spec = ArchitectureSpec.unregistered("quasar", 96)
+    spec = ArchitectureSpec.unregistered(UNREGISTERED_ARCH, 96)
 
     assert spec.worker_cores == 96
     for field in (
