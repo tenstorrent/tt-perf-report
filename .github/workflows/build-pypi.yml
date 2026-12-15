@@ -54,6 +54,28 @@ jobs:
         path: dist/
         retention-days: 1
 
+  # publish-to-pypi downloads the build artifact only on main, so a change to
+  # either artifact action would first run there on a real release. This job
+  # downloads it the same way on every other branch, and publishes nothing.
+  verify-dist-artifact:
+    name: Check the distribution artifact downloads
+    needs:
+    - build
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+    - name: Download all the dists
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: python-package-distributions
+        path: dist/
+    - name: Check for a wheel and a source tarball
+      run: |
+        set -euo pipefail
+        ls -l dist/
+        compgen -G 'dist/*.whl' >/dev/null || { echo "::error::No wheel in dist/"; exit 1; }
+        compgen -G 'dist/*.tar.gz' >/dev/null || { echo "::error::No source tarball in dist/"; exit 1; }
+
   release-check:
     name: Check for a release
     if: github.ref == 'refs/heads/main'
