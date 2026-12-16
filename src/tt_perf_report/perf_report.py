@@ -357,8 +357,10 @@ class ArchitectureSpec:
             return "wormhole"
 
         # Get all non-empty, non-null values
+        # A whitespace-only value is as empty as a blank one; names are stripped
+        # when looked up, so it would otherwise read as an architecture named ''.
         arch_values = df["DEVICE ARCH"].dropna()
-        arch_values = arch_values[arch_values != ""]
+        arch_values = arch_values[arch_values.astype(str).str.strip() != ""]
 
         if arch_values.empty:
             print(

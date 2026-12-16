@@ -4,6 +4,7 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 
 import csv
+import dataclasses
 import os
 import tempfile
 import re
@@ -3108,6 +3109,16 @@ def test_device_arch_warnings_print_once(mocker, arch_values, warning):
     assert stdout.count(warning) == 1
 
 
+def test_whitespace_only_device_arch_counts_as_blank(mocker):
+    rows = [_subdevice_row("MatmulDeviceOperation", "", "64", "64", 1000, **{"DEVICE ARCH": "  "})]
+
+    _, rows, stdout = _run_report(mocker, _rows_to_csv(rows))
+
+    assert "No DEVICE ARCH values found" in stdout
+    assert "no spec for architecture" not in stdout
+    assert rows[0]["Bound Analysis"] == "full"
+
+
 def test_unregistered_device_arch_keeps_dram_sharded_core_count(mocker):
     # The DRAM-interface worker count is part of the spec; without one, the
     # profiler's CORE COUNT stands.
@@ -3168,21 +3179,35 @@ def test_from_df_names_where_the_architecture_came_from(capsys):
     assert "no spec for architecture" not in capsys.readouterr().out
 
 
+# has_peaks reads one of these and stands for the rest, so a spec has all or none.
+PEAK_FIELDS = (
+    "dram_sharded_matmul_cores",
+    "dram_bandwidth_gb_s",
+    "tflops_hifi4",
+    "tflops_hifi3",
+    "tflops_hifi2",
+    "tflops_lofi",
+)
+
+
+def test_peak_fields_are_every_optional_spec_field():
+    # A peak field added to the spec but not here would go unchecked below.
+    fields = {f.name for f in dataclasses.fields(ArchitectureSpec)}
+    assert fields - set(PEAK_FIELDS) == {"name", "worker_cores", "observed_budgets"}
+
+
 def test_unregistered_spec_clears_every_peak():
     spec = ArchitectureSpec.unregistered(UNREGISTERED_ARCH, 96)
 
     assert spec.worker_cores == 96
-    for field in (
-        "dram_sharded_matmul_cores",
-        "dram_bandwidth_gb_s",
-        "tflops_hifi4",
-        "tflops_hifi3",
-        "tflops_hifi2",
-        "tflops_lofi",
-    ):
+    assert not spec.has_peaks
+    for field in PEAK_FIELDS:
         assert getattr(spec, field) is None, field
 
 
-def test_registered_specs_have_peaks():
-    for name in ("wormhole", "blackhole", "blackhole_p100", "bh20", "n1"):
-        assert ArchitectureSpec.from_name(name).has_peaks
+def test_registered_specs_have_every_peak():
+    # Every spec, including ones registered after this test was written.
+    for spec in ArchitectureSpec._SPECS.values():
+        assert spec.has_peaks, spec.name
+        for field in PEAK_FIELDS:
+            assert getattr(spec, field) is not None, (spec.name, field)
