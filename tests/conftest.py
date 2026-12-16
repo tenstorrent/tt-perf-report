@@ -10,7 +10,7 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 
 import pytest
 
-from tt_perf_report import perf_report
+from tt_perf_report import measured, perf_report
 
 
 @pytest.fixture
@@ -25,3 +25,14 @@ def reset_classification_cache():
     yield
     perf_report.OPERATION_CATEGORIES_EXTENDED = None
     perf_report._UNCLASSIFIED_OPS_WARNED.clear()
+
+
+@pytest.fixture(autouse=True)
+def no_profiler_log_discovery(request, monkeypatch):
+    """Keep a stray .logs folder near a test CSV from adding measured columns to a report.
+
+    generate_perf_report looks for the tracy run's .logs folder by default. Tests that exercise
+    that search opt in with @pytest.mark.profiler_logs.
+    """
+    if request.node.get_closest_marker("profiler_logs") is None:
+        monkeypatch.setattr(measured, "find_profiler_logs", lambda csv_path: None)
