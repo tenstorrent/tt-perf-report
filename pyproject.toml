@@ -30,6 +30,7 @@ test = ["pytest", "pytest-mock", "packaging"]
 
 [project.scripts]
 tt-perf-report = "tt_perf_report.perf_report:main"
+tt-perf-report-compare = "tt_perf_report.compare:main"
 
 [project.urls]
 Repository = "https://github.com/tenstorrent/tt-perf-report"

@@ -49,6 +49,7 @@ from tt_perf_report.overlap import (
     measure_overlap,
     split_duration,
 )
+from tt_perf_report.report_columns import DEVICE_ROW_IDS_HEADER, report_csv_column_labels
 from tt_perf_report.sub_device import (
     SUB_DEVICE_ID_COLUMN,
     count_sub_devices,
@@ -108,19 +109,6 @@ stacked_report_csv_column_labels = {
     "Flops_weighted_mean": "Weighted Mean FLOPs [%]",
 }
 
-# The terminal table puts each value's unit in the cell; the per-op --csv writes
-# bare, unrounded numbers, so the unit goes in the header instead, as it does in
-# the stacked CSV. Columns not listed here are written under their table name.
-report_csv_column_labels = {
-    "Total %": "Total [%]",
-    "Device Time": "Device Time [μs]",
-    "Op-to-Op Gap": "Op-to-Op Gap [μs]",
-    "DRAM": "DRAM [GB/s]",
-    "DRAM %": "DRAM [%]",
-    "FLOPs": "FLOPs [TFLOPs]",
-    "FLOPs %": "FLOPs [%]",
-    "Overlap": "Overlap [μs]",
-}
 
 
 def detect_csv_format(df):
@@ -3285,10 +3273,6 @@ def _restore_report_order(result_df):
 
 MERGED_ROWS_COLUMN = "MERGED ORIGINAL ROWS"
 
-# --csv column: the IDs of the per-device rows a merged row stands for, when that
-# is more than its own, so a consumer can link the op to every device's row
-# without reproducing the merge's pairing.
-DEVICE_ROW_IDS_HEADER = "Device Row IDs"
 
 
 def merge_device_rows(df):
