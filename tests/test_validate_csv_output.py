@@ -2951,6 +2951,37 @@ def test_csv_unit_headers_are_the_documented_contract():
     }
 
 
+def test_csv_output_does_not_depend_on_platform_defaults(mocker, tmp_path):
+    # On Windows, open() defaults to the locale encoding (often cp1252) and
+    # turns "\n" into "\r\n". The "μs" unit headers then could not be encoded,
+    # and csv's own "\r\n" row ends became "\r\r\n", which reads back as a
+    # blank row after every row. Simulate those defaults on any platform.
+    real_open = open
+
+    def open_with_windows_defaults(file, mode="r", *args, encoding=None, newline=None, **kwargs):
+        if "b" not in mode:
+            encoding = encoding or "cp1252"
+            if newline is None and "w" in mode:
+                newline = "\r\n"
+        return real_open(file, mode, *args, encoding=encoding, newline=newline, **kwargs)
+
+    mocker.patch("tt_perf_report.perf_report.open", open_with_windows_defaults, create=True)
+    mocker.patch("sys.stdout", StringIO())
+    output = tmp_path / "report.csv"
+    generate_perf_report(
+        csv_files=[os.path.join(os.path.dirname(__file__), "data", "bh_p100_dlv3.csv")],
+        csv_output_file=str(output),
+        **_REPORT_DEFAULTS,
+    )
+
+    text = output.read_bytes().decode("utf-8")
+    assert "μs" in text
+    with open(output, newline="", encoding="utf-8") as f:
+        rows = list(csv.reader(f))
+    assert len(rows) > 1
+    assert all(rows), "the CSV output contains blank rows"
+
+
 # An architecture tt-metal names in DEVICE ARCH before tt-perf-report has a spec
 # for it, such as Quasar (issue #84). The report must still run, and leave blank
 # every figure that needs the architecture's peaks rather than borrow another's.

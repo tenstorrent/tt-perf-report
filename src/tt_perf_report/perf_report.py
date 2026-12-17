@@ -4162,7 +4162,7 @@ def generate_perf_report(
         if raw_op_codes:
             all_headers.append("Raw OP Code")
         print(colored(f"Writing CSV output to {csv_output_file}", "cyan"))
-        with open(csv_output_file, "w") as f:
+        with open(csv_output_file, "w", newline="", encoding="utf-8") as f:
             csv_writer = csv.DictWriter(
                 f,
                 fieldnames=[
