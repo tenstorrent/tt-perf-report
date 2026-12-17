@@ -1,6 +1,29 @@
-name: Publish Python 🐍 distribution 📦 to PyPI and PyPI
+name: Publish Python 🐍 distribution 📦 to PyPI
 
-on: push
+# Release process:
+#   1. Bump `version` in pyproject.toml in a PR.
+#   2. Add the `release` label to that PR.
+#   3. Merge the PR into main.
+# The push to main then builds the package, publishes it to PyPI and creates
+# the `v<version>` tag. Publishing runs only from main, the reviewed branch:
+# the `pypi` environment allows deployments only from main. Tag pushes do not
+# publish.
+#
+# If the label is added after the merge, re-run this workflow's run for the
+# merge commit. The label is read again on each run.
+#
+# If the upload worked but the tag step failed, do not re-run all jobs: the
+# version is then on PyPI and the release check fails. Use "Re-run failed
+# jobs", or create the tag by hand.
+#
+# This file name is part of the PyPI trusted publisher entry. Do not rename it.
+
+on:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -8,11 +31,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.x"
 
@@ -20,33 +43,205 @@ jobs:
       run: >-
         python3 -m
         pip install
-        build
+        build==1.6.1
         --user
     - name: Build a binary wheel and a source tarball
       run: python3 -m build
     - name: Store the distribution packages
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: python-package-distributions
         path: dist/
+        retention-days: 1
+
+  # publish-to-pypi downloads the build artifact only on main, so a change to
+  # either artifact action would first run there on a real release. This job
+  # downloads it the same way on every other branch, and publishes nothing.
+  verify-dist-artifact:
+    name: Check the distribution artifact downloads
+    needs:
+    - build
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+    - name: Download all the dists
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: python-package-distributions
+        path: dist/
+    - name: Check for a wheel and a source tarball
+      run: |
+        set -euo pipefail
+        ls -l dist/
+        compgen -G 'dist/*.whl' >/dev/null || { echo "::error::No wheel in dist/"; exit 1; }
+        compgen -G 'dist/*.tar.gz' >/dev/null || { echo "::error::No source tarball in dist/"; exit 1; }
+
+  release-check:
+    name: Check for a release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      publish: ${{ steps.decide.outputs.publish }}
+      version: ${{ steps.version.outputs.version }}
+      name: ${{ steps.version.outputs.name }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Find the merged PR and its labels
+      id: pr
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        # The commit-to-PR index can lag behind the push, so retry with a
+        # growing wait. Match only the PR whose merge produced this commit.
+        pr=""
+        failed=0
+        for attempt in 1 2 3 4; do
+          if pr=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+              --jq '[.[] | select(.merged_at != null and .base.ref == "main" and .merge_commit_sha == env.GITHUB_SHA)] | first | .number // empty'); then
+            failed=0
+            [ -n "$pr" ] && break
+          else
+            pr=""
+            failed=1
+            echo "::warning::PR lookup failed (attempt ${attempt})."
+          fi
+          [ "$attempt" -lt 4 ] && sleep $((5 * 2 ** (attempt - 1)))
+        done
+        # Do not skip a release because the API was down.
+        if [ -z "$pr" ] && [ "$failed" = 1 ]; then
+          echo "::error::PR lookup failed on the last attempt. Re-run this workflow."
+          exit 1
+        fi
+        if [ -z "$pr" ]; then
+          echo "::notice::No merged PR found for ${GITHUB_SHA}. Nothing to publish."
+          echo "has_label=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        echo "Merged PR: #${pr}"
+        # Read all labels first. Piping gh into grep -q can end gh with
+        # SIGPIPE and, with pipefail, read as "no label".
+        labels=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${pr}/labels" --jq '.[].name')
+        if grep -qx 'release' <<<"$labels"; then
+          echo "has_label=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice::PR #${pr} has no 'release' label. Nothing to publish."
+          echo "has_label=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Read the package name and version
+      id: version
+      if: steps.pr.outputs.has_label == 'true'
+      run: |
+        set -euo pipefail
+        name=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["name"])')
+        version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+        if ! [[ $name =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]; then
+          echo "::error::Package name '${name}' in pyproject.toml is not valid."
+          exit 1
+        fi
+        # Plain X.Y.Z releases only: no pre-release, local part or leading zeros.
+        if ! [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+          echo "::error::Version '${version}' in pyproject.toml is not a plain X.Y.Z release version, for example 1.6.1."
+          exit 1
+        fi
+        echo "name=${name}" >> "$GITHUB_OUTPUT"
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+    - name: Decide
+      id: decide
+      env:
+        HAS_LABEL: ${{ steps.pr.outputs.has_label }}
+        NAME: ${{ steps.version.outputs.name }}
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        set -euo pipefail
+        if [ "$HAS_LABEL" != "true" ]; then
+          echo "publish=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        status=$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/${NAME}/${VERSION}/json")
+        case "$status" in
+          404)
+            echo "Version ${VERSION} is not on PyPI. Publishing."
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            ;;
+          200)
+            echo "::error::The PR has the 'release' label, but version ${VERSION} is already on PyPI. Bump the version in pyproject.toml."
+            exit 1
+            ;;
+          *)
+            echo "::error::PyPI returned HTTP ${status} for version ${VERSION}."
+            exit 1
+            ;;
+        esac
 
   publish-to-pypi:
     name: >-
       Publish Python 🐍 distribution 📦 to PyPI
-    if: startsWith(github.ref, 'refs/tags/')  # only publish to PyPI on tag pushes
     needs:
     - build
+    - release-check
+    if: needs.release-check.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    # One group per version: a pending release of one version can not
+    # evict the release of another.
+    concurrency:
+      group: pypi-publish-${{ needs.release-check.outputs.version }}
+      cancel-in-progress: false
     environment:
       name: pypi
-      url: https://pypi.org/p/tt-perf-report
+      url: https://pypi.org/p/${{ needs.release-check.outputs.name }}
     permissions:
       id-token: write  # IMPORTANT: mandatory for trusted publishing
     steps:
     - name: Download all the dists
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         name: python-package-distributions
         path: dist/
     - name: Publish distribution 📦 to PyPI
       uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  tag-release:
+    name: Create the release tag
+    needs:
+    - release-check
+    - publish-to-pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: Create v<version> on the published commit
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: v${{ needs.release-check.outputs.version }}
+      run: |
+        set -euo pipefail
+        # Peel annotated tags to the commit they point to.
+        if existing=$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG}" --jq '.sha' 2>/dev/null); then
+          if [ "$existing" = "$GITHUB_SHA" ]; then
+            echo "Tag ${TAG} already points to ${GITHUB_SHA}."
+          else
+            echo "::warning::Tag ${TAG} already exists on ${existing}, not on the published commit ${GITHUB_SHA}. Left as is."
+          fi
+          exit 0
+        fi
+        # The "Create v* release tags" ruleset allows tag creation only for
+        # its bypass actors. If it refuses GITHUB_TOKEN, the package is
+        # already on PyPI: fail this job so the missing tag is seen.
+        if gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${TAG}" -f "sha=${GITHUB_SHA}" >/dev/null; then
+          echo "Created tag ${TAG} on ${GITHUB_SHA}."
+        else
+          msg="Could not create tag ${TAG}. The package is on PyPI. Create the tag on ${GITHUB_SHA} by hand, or add this workflow's token to the bypass list of the 'Create v* release tags' ruleset."
+          echo "::error::${msg}"
+          echo "### Release tag missing" >> "$GITHUB_STEP_SUMMARY"
+          echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+        fi

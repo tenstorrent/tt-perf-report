@@ -15,6 +15,8 @@ csv_values; this module knows nothing about architectures, and callers pass the
 fallback core count they want used when a row carries no usable budget.
 """
 
+from typing import Optional
+
 import pandas as pd
 
 from tt_perf_report.csv_values import (
@@ -73,12 +75,13 @@ def get_op_sub_device_id(row):
     return number
 
 
-def get_op_available_cores(row, fallback_cores: int) -> int:
+def get_op_available_cores(row, fallback_cores: Optional[int]) -> Optional[int]:
     """
     Get the worker cores available to this op's subdevice.
 
     Falls back to fallback_cores - normally the architecture's full grid - when
-    the CSV predates the column, or carries no usable value for this row.
+    the CSV predates the column, or carries no usable value for this row. That
+    is None for an architecture with no registered grid, and so is the result.
     """
     return get_core_count(row, AVAILABLE_WORKER_CORE_COUNT_COLUMN, default=fallback_cores)
 
